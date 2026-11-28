@@ -1,207 +1,257 @@
 # Queryza
 
-分布式全文搜索引擎，对外以 HTTP API 提供服务。
+A distributed full-text search engine that exposes a single HTTP API. Go for the service, C++ for the ranking algorithms, MySQL + Redis for storage, Vue 3 for the admin console.
+
+Current version **v0.2.0**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+
+[简体中文](README.zh-CN.md)
 
 ---
 
-## 界面预览
+## Screenshots
 
-| 系统概览 | 文档库 |
+| Overview | Documents |
 |---|---|
 | ![](docs/screenshots/02-overview.jpg) | ![](docs/screenshots/03-docs.jpg) |
 
-| 节点管理 | 清洗规则库 |
+| Nodes | Vector models |
 |---|---|
-| ![](docs/screenshots/06-nodes.jpg) | ![](docs/screenshots/10-rules.jpg) |
+| ![](docs/screenshots/06-nodes.jpg) | ![](docs/screenshots/12-embedding.jpg) |
 
-| 域名分配（主副本 / 副本） | 搜索测试 |
+| Domain assignment (primary / replica) | Search test |
 |---|---|
 | ![](docs/screenshots/11-assign.jpg) | ![](docs/screenshots/09-search.jpg) |
 
 ---
 
-## 架构
+## Architecture
 
 ```
                     ┌──────────────────────────────┐
-   HTTP 单端口 ───▶ │  主节点 / standalone          │
-   /api/v1/search   │  · API 网关 + 鉴权 + 配额      │
-   {admin_path}     │  · 节点注册 / 心跳 / 密钥校验   │
-                    │  · 域名多副本分配 + 再均衡      │
-                    │  · fan-out 检索 + 归一化合并    │
+   HTTP, one port ─▶│  master / standalone         │
+   /api/v1/search   │  · API gateway + auth + quota│
+   {admin_path}     │  · node register / heartbeat │
+                    │  · domain shard assignment   │
+                    │  · fan-out search + merge    │
                     └───────────┬──────────────────┘
-                                │ /internal/search（HMAC 签名）
+                                │ /internal/search (HMAC signed)
                  ┌──────────────┼──────────────┐
                  ▼              ▼              ▼
              ┌────────┐    ┌────────┐    ┌────────┐
-             │ 节点 A │    │ 节点 B │    │ 节点 C │
-             │ 抓取   │    │ 抓取   │    │ 抓取   │
-             │ 索引   │    │ 索引   │    │ 索引   │
-             │ 本地检索│   │ 本地检索│   │ 本地检索│
+             │ Node A │    │ Node B │    │ Node C │
+             │ crawl  │    │ crawl  │    │ crawl  │
+             │ index  │    │ index  │    │ index  │
+             │ search │    │ search │    │ search │
              └───┬────┘    └───┬────┘    └───┬────┘
                  └─────────────┼─────────────┘
-                        MySQL（正排/倒排/元数据/副本归属）
-                        Redis（热数据/查询缓存/QPS/配额）
+                        MySQL (documents / inverted / metadata / shard ownership)
+                        Redis (hot data / query cache / QPS / quota)
 
-域名 → 节点 是多对多：一个域名可在 N 个节点各存一份（replica_factor），
-但检索只向「主副本」要结果，副本平时不参与召回，仅用于故障接管。
+domain → node is many-to-many: a domain can live on N nodes (replica_factor),
+but search only asks the primary replica. Replicas stay idle and take over on failure.
 ```
 
-- **单端口**：管理后台、公开 API、内部接口共用 `server.addr` 一个端口；admin 路径启动时随机生成（可配置）。
-- **域名多副本**：每个域名分配 `replica_factor` 个节点（默认 1），其中一个为**主副本**，负责抓取与入库；检索只向主副本要结果，避免同一文档被多节点重复召回。
-- **故障接管**：主副本离线时，主节点先到持有该域名副本的节点代查（对调用方无感），心跳超时后自动把副本提为主副本。
-- **再均衡**：新节点加入后，把主副本从最忙的节点挪一部分给最闲的节点，同时补齐副本数。
-- **冷热分离**：冷数据落 MySQL；热数据/查询结果/热词落 Redis。
-- **节点鉴权**：节点与主节点之间的 `/internal/*` 接口全部走 HMAC-SHA256 签名，密钥一节点一把，未注册或已禁用的节点直接 403。
-- **中心调度单点**：主节点负责节点注册、心跳、域名分配与检索 fan-out；主节点不可用时集群无法调度（设计如此，后续可加主备）。
+- **Single port**: admin console, public API and internal endpoints all share `server.addr`; the admin path is randomly generated at startup (configurable).
+- **Domain replicas**: every domain is assigned `replica_factor` nodes (default 1). One of them is the **primary replica** and owns crawling and indexing; search only queries the primary so the same document is never returned twice.
+- **Failover**: when the primary is offline the master transparently queries a replica holding the same domain; after a heartbeat timeout the replica is promoted.
+- **Rebalancing**: when a node joins, part of the primary load moves from the busiest node to the idlest one, and the replica count is topped up.
+- **Hot / cold split**: cold data in MySQL, hot documents, query results and trending terms in Redis.
+- **Node authentication**: all `/internal/*` calls between nodes use HMAC-SHA256 with one key per node; unregistered or disabled nodes get 403.
+- **Single scheduler**: the master handles registration, heartbeats, shard assignment and search fan-out. Without it the cluster cannot schedule (by design; active/standby is future work).
 
-## 检索链路
+## Retrieval pipeline
 
 ```
-query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN）
-      → 归一化融合 → 业务权重（站点/动态/信任/时效/作弊惩罚）→ TopK → 摘要
+query → normalize → C++ tokenizer → parallel recall (inverted BM25 / vector ANN)
+      → normalize + fuse → business weights (site / dynamic / trust / freshness / spam) → TopK → snippet
 ```
 
-- 分词、BM25、余弦相似度、RRF 由 `algo/`（C++）提供，Go 通过 cgo 调用；算法层编为静态库并链入二进制。
-- 单节点（standalone / 仅本机在线）直接返回本地原始分数；多节点时各节点结果 min-max 归一化后按节点权重合并去重。
-- 向量检索：文档入库异步调用 OpenAI 兼容 `embeddings` 接口，向量存 MySQL BLOB；查询时对候选集做余弦计算（当前为暴力计算，规模上来后可替换为 HNSW）。
+- Tokenization, BM25, cosine similarity and RRF live in `algo/` (C++) and are called through cgo; the algorithm layer is compiled into a static library and linked into the binary.
+- A single node (standalone, or only the local node online) returns raw local scores; with several nodes, each node's results are min-max normalized, then merged and deduplicated by node weight.
+- Vector recall: documents are embedded asynchronously through an OpenAI-compatible `embeddings` endpoint or a local model, vectors are stored as MySQL BLOBs, and queries compute cosine over the candidate set (brute force today; swap in HNSW when the corpus grows).
 
-## 内容清洗规则库
+## Vector models
 
-正文抽取不是一套通用启发式，而是**规则库 + 通用兜底**：
+Three built-in models, fixed order — the first one is the default:
 
-1. 先按**域名后缀**匹配（`cnblogs.com`、`zhihu.com` …），最具体的优先；
-2. 域名没命中时按**页面指纹**识别 CMS（`wp-content`、`Powered by Discuz`、`typecho` …）；
-3. 都没命中才走**通用规则**：语义标签 → 常见正文类名 → 段落密度打分。
+| # | Model | Dim | Size | Pooling | Languages | Open-source |
+|---|---|---|---|---|---|---|
+| 1 | `awaembdding-v1-flash` **〔Lightweight pick〕** | 256 | 48 MB | mean | zh (multilingual incidental) | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | zh / en | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
+| 3 | `m3e-small` | 512 | 100 MB | mean | zh | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
 
-每条规则包含：正文选择器、需要剔除的区块选择器、id/class 关键词、标题选择器、最小长度。
-规则命中的正文过短时自动回落通用规则，不会把页面洗成空。内置 **121 条**规则，覆盖
-国内技术社区、新闻门户、论坛/CMS 引擎与常见海外站点；抓取日志里会记录命中的规则 ID，
-后台「清洗规则」页可直接查看。
+Two deployment modes:
 
-新增站点只需在 `internal/crawler/ruleset.go` 里加一条：
+- **Local (`provider: local`)** — pure-Go CPU inference, no Python, no ONNX Runtime, no `libtorch`. The binary parses `model.pt` / `pytorch_model.bin` / `model.safetensors` and runs the transformer itself. Models are downloaded on demand: the hub probes **Hugging Face official first, falls back to `hf-mirror.com`** based on the detected network, retries with the other source on failure, and writes files atomically (`.part` → rename). Downloads include everything the model needs — weights, `tokenizer.json`, `config.json`, pooling config.
+- **OpenAI-compatible (`provider: openai`)** — any `/v1/embeddings` service: OpenAI, SiliconFlow, DashScope, vLLM, Ollama, Xinference…
+
+### Node-level configuration
+
+The vector configuration can be **shared** or **per node**:
+
+- **Shared (inherit global)** — the node `embedding` block is absent, so the node uses the global configuration. This is the default and is intended for an OpenAI-compatible service that every node can reach.
+- **Node-specific** — the `embedding` block exists on that node and overrides the global one, field by field. **Only a node-specific block can switch that node to `local` inference**, because model files and CPU budget belong to one machine.
+
+```yaml
+embedding:                     # global (shared) configuration
+  enabled: true
+  provider: openai
+  base_url: "https://api.siliconflow.cn/v1"
+  model: "BAAI/bge-m3"
+  dim: 1024
+
+nodes:
+  node-2:
+    embedding:                 # this node opts out of the shared config
+      provider: local
+      model: awaembdding-v1-flash
+      models_dir: data/models
+      endpoint: auto           # auto | official | mirror
+      auto_download: true
+      threads: 8
+```
+
+Assignments pushed from the admin console reach child nodes through the heartbeat response, so a node never needs to read the master's database. The active provider is swapped atomically: while a model downloads or loads, the previous provider keeps serving.
+
+Details, model notes and benchmarks: [`docs/vector-models.md`](docs/vector-models.md).
+
+## Content extraction rule library
+
+Body extraction is not a single generic heuristic — it is a **rule library plus a generic fallback**:
+
+1. Match by **domain suffix** first (`cnblogs.com`, `zhihu.com` …), most specific wins;
+2. If no domain matches, detect the CMS by **page fingerprint** (`wp-content`, `Powered by Discuz`, `typecho` …);
+3. Only then fall back to **generic rules**: semantic tags → common body class names → paragraph density scoring.
+
+Each rule carries body selectors, block selectors to strip, id/class keywords, title selectors and a minimum length.
+If a matched body is too short the generic rules take over, so a page is never washed blank. There are **121 built-in rules** covering Chinese tech communities, news portals, forum/CMS engines and common overseas sites. Crawl logs record the matched rule ID and the admin **Extraction rules** page lists them all.
+
+Adding a site is one entry in `internal/crawler/ruleset.go`:
 
 ```go
-{ID: "example", Name: "示例站", Priority: 100, Domains: []string{"example.com"},
+{ID: "example", Name: "Example", Priority: 100, Domains: []string{"example.com"},
     Content: []string{".article-body", "article"},
     Strip:   []string{".comment", ".sidebar"},
     Title:   []string{"h1"}, MinLen: 150},
 ```
 
-## 目录
+## Layout
 
 ```
-cmd/queryza/          程序入口（角色、参数、依赖装配）
-internal/config/      配置加载 + 节点级覆盖 + 运行时热更新
-internal/store/       MySQL schema / 连接、Redis 封装
-internal/algo/        cgo 封装 C++ 算法
-internal/crawler/     抓取器（请求头/代理组/robots）、HTML 解析、Frontier、主循环
-internal/index/       索引写入、Embedding 客户端
-internal/search/      本地检索与排序
-internal/cluster/     中心调度、节点 Agent、fan-out 合并
-internal/api/         单端口路由、管理 API、内部 API
-internal/auth/        API Key 与管理员登录态
-algo/                 C++ 算法源码
-frontend/admin/       Vue 3 管理后台（内嵌）
-seeds/seeds.json      基本索引表（种子站点）
-configs/config.yaml   系统配置
+cmd/queryza/          entry point (role, flags, dependency wiring)
+internal/config/      config loading + node overrides + runtime hot reload
+internal/store/       MySQL schema / connections, Redis wrapper
+internal/algo/        cgo bindings for the C++ algorithms
+internal/embedding/   model catalog, hub download, tokenizer, weights, inference, provider manager
+internal/crawler/     fetcher (headers / proxy groups / robots), HTML parsing, frontier, main loop
+internal/index/       index writer, embedding queue, auto backfill
+internal/search/      local retrieval and ranking
+internal/cluster/     scheduler, node agent, fan-out merge
+internal/api/         single-port routing, admin API, internal API
+internal/auth/        API keys and admin sessions
+algo/                 C++ algorithm sources
+frontend/admin/       Vue 3 admin console (embedded)
+seeds/seeds.json      seed sites
+configs/config.yaml   system configuration
 ```
 
-## 依赖
+## Requirements
 
 - Go 1.21+
-- g++（C++17）
+- g++ (C++17)
 - MySQL / MariaDB
 - Redis
+- For `provider: local`: nothing extra — inference is pure Go. Roughly 200 MB of disk per model.
 
-## 安装（预编译包）
+## Install (prebuilt package)
 
-从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
+Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.1.0-linux-amd64.tar.gz
-cd queryza-0.1.0-linux-amd64
+tar -xzf queryza-0.2.0-linux-amd64.tar.gz
+cd queryza-0.2.0-linux-amd64
 
-# 准备依赖：MySQL/MariaDB + Redis
+# prepare dependencies: MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
   CREATE USER 'queryza'@'localhost' IDENTIFIED BY 'queryza';
   GRANT ALL ON queryza.* TO 'queryza'@'localhost';"
 
-./start.sh                      # 读取 configs/config.yaml 启动
-# 或指定端口与后台路径
+./start.sh                      # starts with configs/config.yaml
+# or specify port and admin path
 ./queryza -config configs/config.yaml -addr :8080 -admin-path /qz-admin
 ```
 
-预编译二进制已静态链接 C++ 算法层，不依赖 `libqzalgo.so`，只需系统具备
-glibc / libstdc++（主流发行版默认自带）。
+The prebuilt binary statically links the C++ layer — no `libqzalgo.so` needed, only glibc / libstdc++ (present on every mainstream distribution).
 
-## 从源码构建
+## Build from source
 
 ```bash
-# 1. 编译 C++ 算法层（静态库）
-make algo          # 生成 algo/libqzalgo.a
+# 1. build the C++ algorithm layer (static library)
+make algo          # produces algo/libqzalgo.a
 
-# 2. 初始化数据库
+# 2. initialize the database
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
   CREATE USER 'queryza'@'localhost' IDENTIFIED BY 'queryza';
   GRANT ALL ON queryza.* TO 'queryza'@'localhost';"
 
-# 3. 编译主程序
-make build         # 生成 bin/queryza，版本号由 VERSION 注入
+# 3. build the service
+make build         # produces bin/queryza, version injected from VERSION
 
-# 4. 运行
+# 4. run
 make run
 
-# 5. 打包发布产物（可选）
-make dist          # 生成 dist/queryza-<version>-linux-amd64.tar.gz
+# 5. package a release artifact (optional)
+make dist          # produces dist/queryza-<version>-linux-amd64.tar.gz
 ```
 
-启动后终端会打印随机管理后台路径与登录账号（默认 `admin / admin123`，可用环境变量
-`QZ_ADMIN_USER` / `QZ_ADMIN_PASS` 覆盖）。
+On startup the terminal prints the random admin path and the login account (default `admin / admin123`, override with `QZ_ADMIN_USER` / `QZ_ADMIN_PASS`).
 
-## 使用
+## Usage
 
-### 1. 管理后台
+### 1. Admin console
 
-浏览器打开终端打印的 `http://127.0.0.1:8080/qz-xxxxxxxx`，登录后可：
+Open the `http://127.0.0.1:8080/qz-xxxxxxxx` path printed by the terminal. From there you can:
 
-- 查看索引规模、抓取进度、节点状态
-- 启动/停止抓取、手动入队 URL
-- 管理种子站点
-- 搜索测试（分词、BM25、向量分、来源、关键词高亮、分页、联想）
-- 文档库（按节点分组查看，服务端分页，不会一次拉全量）
-- 域名分配（按权重均衡、大域名分片、手动改派分片主副本）
-- 创建 API 密钥（配额/QPS/结果上限）
-- 修改检索权重与抓取配置
+- watch index size, crawl progress and node status
+- start / stop crawling and enqueue URLs manually
+- manage seed sites
+- run search tests (tokens, BM25, vector score, source, keyword highlight, pagination, suggestions)
+- browse the document library, grouped by node, paginated server-side
+- assign domains (weight-balanced, big-domain sharding, manual shard re-assignment)
+- create API keys (quota / QPS / result limit)
+- inspect and tune the vector model stack
+- edit ranking weights and crawler settings
 
-### 2. 调用检索 API
+The console speaks **English and Chinese**: the switcher sits in the top-left of the sidebar (and top-right of the login page), and the initial language follows the browser — anything that is not Chinese opens in English.
 
-先在后台创建密钥，然后：
+### 2. Call the search API
+
+Create a key in the console first, then:
 
 ```bash
-# 第 1 页，每页 10 条
+# page 1, 10 results per page
 curl -H "X-API-Key: qz_xxx" \
-  "http://127.0.0.1:8080/api/v1/search?q=搜索引擎&page=1&size=10"
+  "http://127.0.0.1:8080/api/v1/search?q=search+engine&page=1&size=10"
 
-# 也可以直接给 offset
+# offset also works
 curl -H "X-API-Key: qz_xxx" \
-  "http://127.0.0.1:8080/api/v1/search?q=搜索引擎&size=10&offset=20"
+  "http://127.0.0.1:8080/api/v1/search?q=search+engine&size=10&offset=20"
 
-# POST 写法
+# POST
 curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
-  -d '{"query":"搜索引擎","page":2,"size":10}' \
+  -d '{"query":"search engine","page":2,"size":10}' \
   http://127.0.0.1:8080/api/v1/search
 
-# 联想
-curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
+# suggestions
+curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=data"
 ```
 
-响应：
+Response:
 
 ```json
 {
-  "query": "搜索引擎",
-  "tokens": ["搜索", "索引", "引擎"],
+  "query": "search engine",
+  "tokens": ["search", "engine"],
   "mode": "keyword",
   "total": 913,
   "page": 1,
@@ -215,73 +265,70 @@ curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
 }
 ```
 
-`total` 是倒排真实召回量；`pages` 按 `size` 算好，直接拿来渲染分页条即可。
-`top_k` 仍作为 `size` 的别名兼容旧调用。
+`total` is the real number of documents recalled from the inverted index; `pages` is precomputed from `size`, ready to render a pager.
+`top_k` is still accepted as an alias of `size` for older clients.
 
-### 3. 集群部署
+### 3. Cluster deployment
 
-主节点：
+Master:
 
 ```bash
 ./bin/queryza -config configs/config.yaml -role master -node-id master \
   -addr :8080 -advertise http://10.0.0.1:8080 -admin-path /my-admin -replica 2
 ```
 
-子节点不再手写密钥，改由后台发放**一次性加入令牌**：
+Child nodes no longer need a hand-written secret — the console issues a **one-time join token**:
 
-1. 后台「集群 / 节点」→ 添加节点，填节点 ID 与对外地址；
-2. 复制生成的命令到目标机器执行：
+1. Console → Cluster / Nodes → add node, fill in node ID and public address;
+2. Copy the generated command to the target machine:
 
 ```bash
 ./queryza -config configs/config.yaml -role node -node-id node-2 \
   -addr :8081 -advertise http://10.0.0.2:8081 \
   -master "https://cdn-a.example.com,https://cdn-b.example.com,http://10.0.0.1:8080" \
-  -token <一次性令牌>
+  -token <one-time-token>
 ```
 
-节点首次启动用令牌换取密钥，写入 `data/node_identity.json`，之后启动不再需要 token。
+The first start exchanges the token for a key and writes it to `data/node_identity.json`; later starts need no token.
 
-> 节点**不带管理界面**：它只监听 `/internal/*` 内部接口，其余路径一律 404。
-> 抓取开关由主节点后台统一下发到各节点，各节点只领取自己负责的域名。
+> Nodes **have no admin UI**: they only listen on `/internal/*`, every other path returns 404.
+> The crawl switch is pushed from the master, and each node only claims the domains it owns.
 
-**主地址表**按顺序尝试：前面的是 CDN 入口，最后可以放直连 IP；某个入口不通就自动切下一个，
-每分钟回到表首重试（CDN 套餐恢复后会自动切回去）。
+**Master address list** is tried in order: CDN entry points first, direct IP last; the next entry is used when one fails, and the list is retried from the top every minute (so traffic returns to the CDN once it recovers).
 
-**按权重分配**：节点权重表示它能承载多少内容。分配时选「已承载分片数 / 权重」最小的节点，
-所以权重 2 的节点会分到大约两倍的分片。后台「域名分配 → 按权重均衡」可立刻重算，
-之后每 6 个心跳也会自动校正一次。
+**Weight-based assignment**: a node's weight says how much content it can hold. Assignment picks the node with the smallest `assigned shards / weight`, so a node with weight 2 gets roughly twice the shards. The console's **Domain assignment → Balance by weight** recomputes immediately, and every 6 heartbeats afterwards.
 
-**大域名分片**：单个域名文档量太大时（例如论坛、聚合站），可以把它拆成 1/2/4/8 个分片，
-每个分片独立选主副本节点，URL 按哈希落到其中一个。检索照常 fan-out，结果按 URL 去重，
-对调用方完全透明。`cluster.shard_docs_per_node`（默认 20000）控制自动拆片的阈值，
-后台也能对单个域名手动调整。注意：调大分片后已入库的文档不会迁移，需要重新抓一轮才会均匀。
+**Big-domain sharding**: when a single domain grows too large (forums, aggregators) it can be split into 1/2/4/8 shards, each with its own primary node, URLs landing on a shard by hash. Search fans out as usual and deduplicates by URL, fully transparent to callers. `cluster.shard_docs_per_node` (default 20000) sets the automatic split threshold, and the console can adjust a single domain by hand. Note: raising the shard count does not migrate existing documents — crawl the domain again to rebalance.
 
-**多副本**：`-replica 2` 表示每个域名在两个节点各存一份。抓取由主副本负责，
-检索只问主副本；主副本挂掉时先由副本代查，心跳超时后副本自动提为主副本。
+**Replicas**: `-replica 2` keeps one copy of every domain on two nodes. Crawling is done by the primary, search only asks the primary; when it dies a replica answers, and after the heartbeat timeout it is promoted.
 
-**节点鉴权**：`/internal/register|heartbeat|search` 全部要求签名头
-（`X-QZ-Node` / `X-QZ-Ts` / `X-QZ-Sign`），密钥一节点一把，时间戳偏移超过 5 分钟直接拒绝。
+**Node authentication**: `/internal/register|heartbeat|search` all require signature headers (`X-QZ-Node` / `X-QZ-Ts` / `X-QZ-Sign`), one key per node, with timestamps more than 5 minutes off rejected outright.
 
-## 配置要点
+## Configuration highlights
 
-| 配置 | 说明 |
+| Key | Meaning |
 |---|---|
-| `server.admin_path_random` | 为 true 时启动随机生成 admin 路径 |
-| `crawler.mode` | `targeted` 只抓种子站点、关闭域名自发现；`full` 全网扩散 |
-| `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖 |
-| `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON） |
-| `crawler.block_domains` | 黑名单，两种模式均生效 |
-| `search.*` | BM25 参数、各路权重、时效与作弊惩罚 |
-| `embedding.*` | OpenAI 兼容向量接口（base_url / api_key / model / dim） |
-| `limits.max_db_docs_per_node` | 单节点最大文档数 |
-| `limits.max_redis_docs` | Redis 热数据上限 |
-| `cluster.replica_factor` | 每个域名的副本数，1 为单副本 |
-| `cluster.master_addrs` | 主节点地址表，按顺序故障切换 |
-| `cluster.require_auth` | 是否强制内部接口签名，默认 true |
+| `server.admin_path_random` | generate a random admin path on startup |
+| `crawler.mode` | `targeted` crawls seed sites only, no domain discovery; `full` spreads across the web |
+| `crawler.default_headers` | global default request headers; `nodes.<id>.headers` overrides per node |
+| `crawler.proxy_group` | proxy group name; the list lives in `system_config.proxy_groups` (JSON) |
+| `crawler.block_domains` | blacklist, applies in both modes |
+| `search.*` | BM25 parameters, per-channel weights, freshness and spam penalties |
+| `embedding.provider` | `local` (built-in model, this node) or `openai` (compatible endpoint, shareable) |
+| `embedding.models_dir` | where local models are stored (default `data/models`) |
+| `embedding.endpoint` | `auto` probes the official hub then the mirror; or force `official` / `mirror` |
+| `embedding.auto_download` | download a missing local model automatically |
+| `embedding.auto_backfill` | embed historical documents once the model is ready |
+| `embedding.batch_size` | documents per embedding batch (default 8) |
+| `limits.max_db_docs_per_node` | maximum documents per node |
+| `limits.max_redis_docs` | Redis hot data cap |
+| `cluster.replica_factor` | replicas per domain, 1 means single copy |
+| `cluster.master_addrs` | master address list, failover in order |
+| `cluster.require_auth` | enforce internal request signing, default true |
 
-### 代理组配置
+### Proxy groups
 
-代理组存在数据库 `system_config` 表（key=`proxy_groups`），格式：
+Proxy groups live in the `system_config` table (key=`proxy_groups`):
 
 ```json
 {
@@ -290,11 +337,11 @@ curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
 }
 ```
 
-然后 `crawler.proxy_group: "default"` 或节点级覆盖。抓取时按轮询选取代理。
+Then set `crawler.proxy_group: "default"` or override it per node. Proxies are picked round-robin per request.
 
-### 节点级配置
+### Node-level overrides
 
-`configs/config.yaml` 的 `nodes` 段：
+The `nodes` block in `configs/config.yaml`:
 
 ```yaml
 nodes:
@@ -307,45 +354,49 @@ nodes:
     max_db_docs: 500000
 ```
 
-未配置的字段继承系统总配置。
+Fields that are not set inherit the global configuration.
 
-## 已知限制
+## Known limitations
 
-- 向量检索当前为候选集暴力余弦；文档量到百万级需换 HNSW / 专用向量库。
-- 中心调度为单点，无自动主备切换。
-- 倒排索引存 MySQL，大规模下建议改为专用索引文件或列存。
-- 部分站点（如 52pojie）有 Cloudflare 防护，默认请求头可能返回 403，需配置 Cookie 或代理。
-- 中文分词为 bigram 方案，无词典与词性，适合通用召回，专业领域可替换为词典分词。
+- Vector recall is brute-force cosine over the candidate set; at millions of documents switch to HNSW or a dedicated vector store.
+- The scheduler is a single point with no automatic failover.
+- The inverted index lives in MySQL; at large scale move it to dedicated index files or a column store.
+- Some sites (e.g. 52pojie) sit behind Cloudflare and return 403 with default headers — configure cookies or a proxy.
+- Chinese tokenization is bigram-based with no dictionary or POS tags. Good for general recall; swap in a dictionary tokenizer for specialised domains.
+- Local inference is CPU-only and runs on the node that owns the documents, so each such node downloads its own copy of the model.
 
-## 实测
+## Measurements
 
-本机双节点（MariaDB + Redis，master + node-1，`replica_factor=2`）：
+Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 
-| 项目 | 结果 |
+| Item | Result |
 |---|---|
-| 抓取 | 4000+ 次请求，2600+ 页面成功；17 个站点命中各自的专属规则 |
-| 入库 | 2200+ 篇，两个节点分片各占一半（约 1100 / 1100） |
-| 检索 | 集群 fan-out 合并 7ms，跨节点结果无重复 |
-| 副本 | 每个域名 1 主 1 副；主副本宕机后由副本代查，结果不中断 |
-| 鉴权 | 无签名 / 伪造签名 / 未注册节点均返回 401 |
-| 规则命中 | cnblogs、ithome、infoq、jianshu、douban、sspai 等按各自规则抽取 |
+| Crawling | 4000+ requests, 2600+ pages fetched; 17 sites hit their own rule |
+| Indexing | 2200+ documents, split evenly across the two nodes (~1100 each) |
+| Search | cluster fan-out merge in 7 ms, no duplicate across nodes |
+| Replicas | one primary and one replica per domain; search keeps working when the primary dies |
+| Auth | unsigned / forged / unregistered node all return 401 |
+| Rule hits | cnblogs, ithome, infoq, jianshu, douban, sspai extracted by their own rules |
+| Vector | `awaembdding-v1-flash` local, 256-dim, 3,467 documents in the index with 80 % coverage and still backfilling; ~7 ms per query on cache hit |
 
-### 性能（0.1.1 优化后）
+### Performance (after the 0.1.1 optimisation pass)
 
-2900 篇文档 / 180 万条倒排、单机 MariaDB + Redis：
+2900 documents / 1.8 M postings, single-host MariaDB + Redis:
 
-| 环节 | 优化前 | 优化后 |
+| Stage | Before | After |
 |---|---|---|
-| 检索（内部耗时） | 123 ms | **2–3 ms**（内存倒排，正文只回表几十条） |
-| 检索（HTTP 端到端） | 130 ms | **14–34 ms** |
-| 单篇索引 | 32.8 ms | **1.7 ms** 并发 / 11.6 ms 串行 |
-| 索引吞吐 | ~30 篇/秒 | **~370 篇/秒** |
-| 中文分词 | 26 MB/s | **64 MB/s** |
-| 页面解析 | 5.6 ms | 4.7 ms |
-| 抓取吞吐 | 4–5 页/秒 | **37 页/秒** |
+| Search (internal) | 123 ms | **2–3 ms** (in-memory inverted index, bodies fetched for a few dozen hits) |
+| Search (HTTP end to end) | 130 ms | **14–34 ms** |
+| Single document index | 32.8 ms | **1.7 ms** concurrent / 11.6 ms serial |
+| Index throughput | ~30 docs/s | **~370 docs/s** |
+| Chinese tokenization | 26 MB/s | **64 MB/s** |
+| Page parsing | 5.6 ms | 4.7 ms |
+| Crawl throughput | 4–5 pages/s | **37 pages/s** |
 
-抓取吞吐 ≈ 活跃域名数 × (1000 / `per_domain_interval_ms`)。默认 400ms 同域间隔下每个站点 2.5 页/秒，
-是整个链路的硬上限；要更快就加域名，或在后台按节点把间隔调小（有 429 风险）。
+Crawl throughput ≈ active domains × (1000 / `per_domain_interval_ms`). With the default 400 ms per-domain interval that is 2.5 pages/s per site — the hard ceiling of the whole pipeline. Go faster by adding domains, or lower the interval per node in the console (429 risk).
 
-内存索引在后台加载（2900 篇约 8 秒），就绪前检索自动走 SQL；文档数超过 `limits.max_mem_docs`
-（默认 20 万）时自动放弃内存索引，不会把机器撑爆。
+The in-memory index loads in the background (2900 documents take about 8 s); until it is ready search falls back to SQL. Above `limits.max_mem_docs` (default 200 k) the in-memory index is abandoned, so the box never runs out of memory.
+
+## License
+
+[MIT](LICENSE)

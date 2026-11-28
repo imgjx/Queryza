@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -29,6 +30,15 @@ type Indexer struct {
 	batch *batcher
 	// mem 内存倒排，写入成功后同步增量，检索立即可见
 	mem *MemIndex
+	// embedQ 向量化队列：按批合并，避免每篇文档开一个 goroutine 把本地模型打满
+	embedQ chan embedJob
+	// backfillMu 串行化历史向量补齐（自动 + 手动）
+	backfillMu sync.Mutex
+	backfillOn sync.Once
+	// 补齐进度（原子计数，供后台轮询）
+	bfRunning atomic.Bool
+	bfDone    atomic.Int64
+	bfTotal   atomic.Int64
 }
 
 // SetMemIndex 挂载内存倒排索引（可为 nil）。
@@ -37,7 +47,14 @@ func (ix *Indexer) SetMemIndex(m *MemIndex) { ix.mem = m }
 func NewIndexer(db *store.DB, cache *store.Cache, limits config.LimitsConfig, embedder *Embedder) *Indexer {
 	ix := &Indexer{db: db, cache: cache, limits: limits, embedder: embedder}
 	ix.batch = newBatcher(ix)
+	ix.embedQ = make(chan embedJob, 8192)
+	go ix.embedWorker()
 	return ix
+}
+
+type embedJob struct {
+	id   int64
+	text string
 }
 
 func (ix *Indexer) Embedder() *Embedder { return ix.embedder }
@@ -205,20 +222,194 @@ func (ix *Indexer) afterIndex(ctx context.Context, doc *store.Document, tokens [
 	if doc.ID%64 == 0 {
 		ix.cache.ZRemRangeByRank(ctx, "qz:hot:docs", 0, int64(-ix.limits.MaxRedisDocs-1))
 	}
-	if ix.embedder != nil && ix.embedder.Enabled() {
-		go ix.embedAsync(doc.ID, doc.Title+" "+doc.Content)
+	if ix.embedder != nil && ix.embedder.Enabled() && doc.ID != 0 {
+		text := doc.Title + "\n" + doc.Content
+		select {
+		case ix.embedQ <- embedJob{id: doc.ID, text: text}:
+		default:
+			// 队列满时丢弃：历史补齐任务会把漏掉的文档补回来
+		}
 	}
 }
 
-func (ix *Indexer) embedAsync(id int64, text string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	vec, err := ix.embedder.Embed(ctx, text)
-	if err != nil {
-		return
+// embedWorker 按批向量化：最多等 60ms 攒一批，再一次性送入模型。
+func (ix *Indexer) embedWorker() {
+	for job := range ix.embedQ {
+		batch := []embedJob{job}
+		size := 8
+		if ix.embedder != nil {
+			size = ix.embedder.BatchSize()
+		}
+		timer := time.NewTimer(60 * time.Millisecond)
+	collect:
+		for len(batch) < size {
+			select {
+			case j, ok := <-ix.embedQ:
+				if !ok {
+					break collect
+				}
+				batch = append(batch, j)
+			case <-timer.C:
+				break collect
+			}
+		}
+		timer.Stop()
+		if ix.embedder == nil || !ix.embedder.Enabled() {
+			continue
+		}
+		texts := make([]string, len(batch))
+		for i, b := range batch {
+			texts[i] = truncateRunes(b.text, 4000)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		vecs, err := ix.embedder.EmbedBatch(ctx, texts)
+		cancel()
+		if err != nil || len(vecs) != len(batch) {
+			continue
+		}
+		tx, err := ix.db.Begin()
+		if err != nil {
+			continue
+		}
+		stmt, err := tx.Prepare(`UPDATE documents SET embedding=?, embedding_dim=? WHERE id=?`)
+		if err != nil {
+			tx.Rollback()
+			continue
+		}
+		for i, b := range batch {
+			if len(vecs[i]) == 0 {
+				continue
+			}
+			stmt.ExecContext(context.Background(), FloatsToBytes(vecs[i]), len(vecs[i]), b.id)
+		}
+		stmt.Close()
+		tx.Commit()
 	}
-	b := FloatsToBytes(vec)
-	ix.db.ExecContext(ctx, `UPDATE documents SET embedding=?, embedding_dim=? WHERE id=?`, b, len(vec), id)
+}
+
+// StartAutoBackfill 在向量模型就绪后自动补齐历史文档（每轮有上限，避免打满 CPU）。
+func (ix *Indexer) StartAutoBackfill(ctx context.Context) {
+	ix.backfillOn.Do(func() {
+		go func() {
+			t := time.NewTicker(20 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				if ix.embedder == nil || !ix.embedder.Enabled() {
+					continue
+				}
+				if !ix.embedder.Config().AutoBackfill {
+					continue
+				}
+				n, _ := ix.BackfillEmbeddings(ctx, 2000)
+				if n == 0 {
+					time.Sleep(40 * time.Second)
+				}
+			}
+		}()
+	})
+}
+
+// BackfillEmbeddings 为 embedding 为空的历史文档补向量。
+func (ix *Indexer) BackfillEmbeddings(ctx context.Context, limit int) (int, error) {
+	if ix.embedder == nil || !ix.embedder.Enabled() {
+		return 0, errors.New("向量模型未启用")
+	}
+	if limit <= 0 {
+		limit = 5000
+	}
+	ix.backfillMu.Lock()
+	defer ix.backfillMu.Unlock()
+	ix.bfRunning.Store(true)
+	ix.bfDone.Store(0)
+	ix.bfTotal.Store(int64(limit))
+	defer ix.bfRunning.Store(false)
+
+	done := 0
+	batch := 32
+	for done < limit {
+		if ctx.Err() != nil {
+			return done, ctx.Err()
+		}
+		rows, err := ix.db.QueryContext(ctx, `SELECT id,title,LEFT(content,6000) FROM documents
+			WHERE embedding IS NULL ORDER BY id LIMIT ?`, batch)
+		if err != nil {
+			return done, err
+		}
+		type item struct {
+			id    int64
+			title string
+			body  string
+		}
+		var items []item
+		for rows.Next() {
+			var it item
+			if rows.Scan(&it.id, &it.title, &it.body) == nil {
+				items = append(items, it)
+			}
+		}
+		rows.Close()
+		if len(items) == 0 {
+			return done, nil
+		}
+		texts := make([]string, len(items))
+		for i, it := range items {
+			texts[i] = truncateRunes(it.title+"\n"+it.body, 4000)
+		}
+		vecs, err := ix.embedder.EmbedBatch(ctx, texts)
+		if err != nil {
+			return done, err
+		}
+		tx, err := ix.db.Begin()
+		if err != nil {
+			return done, err
+		}
+		stmt, err := tx.Prepare(`UPDATE documents SET embedding=?, embedding_dim=? WHERE id=?`)
+		if err != nil {
+			tx.Rollback()
+			return done, err
+		}
+		for i, it := range items {
+			if i >= len(vecs) || len(vecs[i]) == 0 {
+				continue
+			}
+			stmt.ExecContext(ctx, FloatsToBytes(vecs[i]), len(vecs[i]), it.id)
+			done++
+			ix.bfDone.Store(int64(done))
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return done, err
+		}
+		if done < limit {
+			time.Sleep(120 * time.Millisecond)
+		}
+	}
+	return done, nil
+}
+
+// BackfillProgress 返回当前补齐进度。
+func (ix *Indexer) BackfillProgress() (done, total int64, running bool) {
+	return ix.bfDone.Load(), ix.bfTotal.Load(), ix.bfRunning.Load()
+}
+
+// EmbeddingStats 返回文档总量与已向量化数量。
+func (ix *Indexer) EmbeddingStats(ctx context.Context) (total, embedded int64) {
+	ix.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM documents`).Scan(&total)
+	ix.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM documents WHERE embedding IS NOT NULL`).Scan(&embedded)
+	return
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
 
 func FloatToBytes(f float32) []byte {

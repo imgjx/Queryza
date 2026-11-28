@@ -101,6 +101,8 @@ func main() {
 		cfg.ApplyRuntimeJSON(rc)
 	}
 
+	// 运行时配置里的全局向量配置优先于配置文件
+	cfg.Embedding = cfg.GlobalEmbedding()
 	embedder := index.NewEmbedder(cfg.Embedding)
 	indexer := index.NewIndexer(db, cache, cfg.Limits, embedder)
 	searcher := search.New(db, cache, cfg.Search, embedder, cfg.Cluster.NodeID)
@@ -114,20 +116,30 @@ func main() {
 	cr := crawler.New(cfg, db, cache, cfg.Cluster.NodeID, proxies, indexer)
 
 	master := cluster.NewMaster(cfg, db, searcher)
-	selfCfg, _ := json.Marshal(cfg.SelfConfig())
+	selfCfg := func() string {
+		snap := cfg.SelfConfig()
+		if indexer != nil {
+			snap["embedding_status"] = indexer.Embedder().Status()
+		}
+		b, _ := json.Marshal(snap)
+		return string(b)
+	}
 	master.Register(cluster.RegisterReq{
 		NodeID: cfg.Cluster.NodeID, Name: cfg.Cluster.NodeName, Addr: cfg.Cluster.AdvertiseAddr,
-		Role: cfg.Cluster.Role, Weight: cfg.Cluster.Weight, DocCount: 0, Config: string(selfCfg), Version: version,
+		Role: cfg.Cluster.Role, Weight: cfg.Cluster.Weight, DocCount: 0, Config: selfCfg(), Version: version,
 	})
 	// 域名按主副本归属：只有主副本负责抓取与入库
 	cr.SetOwnership(master)
 
 	// 后台「节点管理」里设置的独立配置：启动时全量应用，运行时每 20 秒轮询热更
-	lastCfgFp := applyNodeOverride(db, cfg, cr)
+	lastCfgFp, lastEmbFp := applyNodeOverride(db, cfg, cr, indexer)
 
 	ctx, stopContext := context.WithCancel(context.Background())
 	defer stopContext()
-	go watchNodeOverride(ctx, db, cfg, cr, lastCfgFp)
+	if cfg.Cluster.Role != "node" {
+		go watchNodeOverride(ctx, db, cfg, cr, indexer, lastCfgFp, lastEmbFp)
+	}
+	go indexer.StartAutoBackfill(ctx)
 	go master.StartMaintenance(ctx)
 	go func() {
 		if n := master.BackfillAssignments(ctx); n > 0 {
@@ -158,7 +170,7 @@ func main() {
 			}
 			report := func() {
 				dc := countOwned(db, cfg.Cluster.NodeID)
-				if err := agent.Register(ctx, dc, string(selfCfg)); err != nil {
+				if err := agent.Register(ctx, dc, selfCfg()); err != nil {
 					log.Printf("注册失败，尝试下一个主节点地址: %v", err)
 				}
 			}
@@ -188,8 +200,11 @@ func main() {
 						log.Printf("同步归属失败: %v", err)
 					}
 					dc := countOwned(db, cfg.Cluster.NodeID)
-					if err := agent.Heartbeat(ctx, dc, string(selfCfg)); err != nil {
-						log.Printf("心跳失败: %v", err)
+					resp, herr := agent.Heartbeat(ctx, dc, selfCfg())
+					if herr != nil {
+						log.Printf("心跳失败: %v", herr)
+					} else {
+						applyHeartbeatConfig(resp, cfg, cr, indexer, &lastEmbFp)
 					}
 				}
 			}
@@ -238,34 +253,41 @@ func main() {
 }
 
 // applyNodeOverride 读取后台保存的本节点独立配置并应用（启动时全量生效）。
-// 返回该节点配置的指纹，供运行时轮询比对。
-func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler) string {
+// 返回抓取配置与向量配置的指纹，供运行时轮询比对。
+func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix *index.Indexer) (string, string) {
+	emb := cfg.EmbeddingFor(config.NodeOverride{})
+	fp := ""
 	raw := db.GetConfig("node_override", "")
-	if raw == "" {
-		return ""
+	if raw != "" {
+		var all map[string]config.NodeOverride
+		if json.Unmarshal([]byte(raw), &all) == nil {
+			if o, ok := all[cfg.Cluster.NodeID]; ok {
+				cfg.ApplyValues(o)
+				emb = cfg.Embedding
+				b, _ := json.Marshal(o)
+				fp = string(b)
+			}
+		}
 	}
-	var all map[string]config.NodeOverride
-	if err := json.Unmarshal([]byte(raw), &all); err != nil {
-		return ""
-	}
-	o, ok := all[cfg.Cluster.NodeID]
-	if !ok {
-		return ""
-	}
-	cfg.ApplyValues(o)
 	if cr != nil {
 		cr.SetConcurrency(cfg.Crawler.Concurrency)
 		cr.SetPerDomainIntervalMS(cfg.Crawler.PerDomainIntervalMS)
 		cr.SetMaxPages(cfg.Crawler.MaxPagesPerRun)
 	}
-	log.Printf("已应用节点独立配置: 并发=%d 同域间隔=%dms 单次上限=%d",
-		cfg.Crawler.Concurrency, cfg.Crawler.PerDomainIntervalMS, cfg.Crawler.MaxPagesPerRun)
-	b, _ := json.Marshal(o)
-	return string(b)
+	if ix != nil {
+		ix.Embedder().Reload(emb)
+	}
+	log.Printf("已应用节点独立配置: 并发=%d 同域间隔=%dms 单次上限=%d 向量=%s/%s",
+		cfg.Crawler.Concurrency, cfg.Crawler.PerDomainIntervalMS, cfg.Crawler.MaxPagesPerRun,
+		emb.Provider, emb.Model)
+	eb, _ := json.Marshal(emb)
+	return fp, string(eb)
 }
 
-// watchNodeOverride 轮询后台下发的节点配置，只热更数值项，避免与抓取协程争用配置结构。
-func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr *crawler.Crawler, last string) {
+// watchNodeOverride 轮询后台下发的节点配置：抓取参数走原子热更，
+// 向量配置交给 Manager 在后台重载，避免与检索协程争用配置结构。
+func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr *crawler.Crawler,
+	ix *index.Indexer, last, lastEmb string) {
 	t := time.NewTicker(20 * time.Second)
 	defer t.Stop()
 	for {
@@ -275,39 +297,89 @@ func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr
 		case <-t.C:
 		}
 		raw := db.GetConfig("node_override", "")
-		if raw == "" {
-			continue
-		}
-		var all map[string]config.NodeOverride
-		if json.Unmarshal([]byte(raw), &all) != nil {
-			continue
-		}
-		o, ok := all[cfg.Cluster.NodeID]
-		if !ok {
-			continue
-		}
-		b, _ := json.Marshal(o)
-		fp := string(b)
-		if fp == last {
-			continue
-		}
-		last = fp
-		if cr != nil {
-			if o.Concurrency != nil {
-				cr.SetConcurrency(*o.Concurrency)
-			}
-			if o.PerDomainIntervalMS != nil {
-				cr.SetPerDomainIntervalMS(*o.PerDomainIntervalMS)
-			}
-			if o.MaxPagesPerRun != nil {
-				cr.SetMaxPages(*o.MaxPagesPerRun)
+		if raw != "" {
+			var all map[string]config.NodeOverride
+			if json.Unmarshal([]byte(raw), &all) == nil {
+				if o, ok := all[cfg.Cluster.NodeID]; ok {
+					b, _ := json.Marshal(o)
+					fp := string(b)
+					if fp != last {
+						last = fp
+						if cr != nil {
+							if o.Concurrency != nil {
+								cr.SetConcurrency(*o.Concurrency)
+							}
+							if o.PerDomainIntervalMS != nil {
+								cr.SetPerDomainIntervalMS(*o.PerDomainIntervalMS)
+							}
+							if o.MaxPagesPerRun != nil {
+								cr.SetMaxPages(*o.MaxPagesPerRun)
+							}
+						}
+						log.Printf("节点配置已更新（后台下发）: %s", fp)
+					}
+				}
 			}
 		}
-		log.Printf("节点配置已更新（后台下发）: %s", fp)
+		// 向量配置单独比对：切到「继承」时也要恢复全局配置
+		o := config.NodeOverride{}
+		if raw != "" {
+			var all map[string]config.NodeOverride
+			if json.Unmarshal([]byte(raw), &all) == nil {
+				o = all[cfg.Cluster.NodeID]
+			}
+		}
+		emb := cfg.EmbeddingFor(o)
+		eb, _ := json.Marshal(emb)
+		if string(eb) != lastEmb {
+			lastEmb = string(eb)
+			if ix != nil {
+				ix.Embedder().Reload(emb)
+			}
+			log.Printf("向量配置已更新（后台下发）: provider=%s model=%s threads=%d", emb.Provider, emb.Model, emb.Threads)
+		}
 	}
 }
 
-func loadProxyGroup(db *store.DB, name string) []string {	if name == "" {
+// applyHeartbeatConfig 应用主节点随心跳下发的节点配置。
+// 子节点不直接读主节点的数据库，所有独立配置都以心跳为准。
+func applyHeartbeatConfig(resp cluster.HeartbeatResp, cfg *config.Config, cr *crawler.Crawler,
+	ix *index.Indexer, lastEmb *string) {
+	var global config.EmbeddingConfig
+	if resp.EmbeddingGlobal != nil {
+		global = *resp.EmbeddingGlobal
+		cfg.SetGlobalEmbedding(global)
+	} else {
+		global = cfg.GlobalEmbedding()
+	}
+	var o config.NodeOverride
+	if resp.Override != nil {
+		o = *resp.Override
+	}
+	if o.Concurrency != nil && *o.Concurrency > 0 {
+		cr.SetConcurrency(*o.Concurrency)
+	}
+	if o.PerDomainIntervalMS != nil && *o.PerDomainIntervalMS >= 0 {
+		cr.SetPerDomainIntervalMS(*o.PerDomainIntervalMS)
+	}
+	if o.MaxPagesPerRun != nil && *o.MaxPagesPerRun >= 0 {
+		cr.SetMaxPages(*o.MaxPagesPerRun)
+	}
+	emb := config.EmbeddingFrom(global, o)
+	b, _ := json.Marshal(emb)
+	if string(b) == *lastEmb {
+		return
+	}
+	*lastEmb = string(b)
+	cfg.Embedding = emb
+	if ix != nil && ix.Embedder() != nil {
+		ix.Embedder().Reload(emb)
+	}
+	log.Printf("心跳配置已更新: 向量=%s/%s 线程=%d", emb.Provider, emb.Model, emb.Threads)
+}
+
+func loadProxyGroup(db *store.DB, name string) []string {
+	if name == "" {
 		return nil
 	}
 	raw := db.GetConfig("proxy_groups", "")

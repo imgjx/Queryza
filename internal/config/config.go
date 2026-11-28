@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -22,6 +23,9 @@ type Config struct {
 	Limits    LimitsConfig            `yaml:"limits"`
 	Nodes     map[string]NodeOverride `yaml:"nodes"`
 	raw       map[string]interface{}
+	// embeddingBase 保存全局向量配置。节点选择「继承」时从这里恢复，
+	// 避免节点独立配置被反复覆盖后无法还原。
+	embeddingBase EmbeddingConfig
 }
 
 type ServerConfig struct {
@@ -98,38 +102,67 @@ type CrawlerConfig struct {
 }
 
 type SearchConfig struct {
-	TopK           int     `yaml:"top_k"`
-	BM25K1         float64 `yaml:"bm25_k1"`
-	BM25B          float64 `yaml:"bm25_b"`
-	RRFK           float64 `yaml:"rrf_k"`
-	VectorWeight   float64 `yaml:"vector_weight"`
-	KeywordWeight  float64 `yaml:"keyword_weight"`
-	SiteWeightW    float64 `yaml:"site_weight_w"`
-	DynamicWeightW float64 `yaml:"dynamic_weight_w"`
-	TrustWeightW   float64 `yaml:"trust_weight_w"`
-	FreshnessW     float64 `yaml:"freshness_w"`
-	SpamPenaltyW   float64 `yaml:"spam_penalty_w"`
-	Hybrid         bool    `yaml:"hybrid"`
-	RerankTopN     int     `yaml:"rerank_top_n"`
-	SnippetLen     int     `yaml:"snippet_len"`
+	TopK           int     `yaml:"top_k" json:"top_k"`
+	BM25K1         float64 `yaml:"bm25_k1" json:"bm25_k1"`
+	BM25B          float64 `yaml:"bm25_b" json:"bm25_b"`
+	RRFK           float64 `yaml:"rrf_k" json:"rrf_k"`
+	VectorWeight   float64 `yaml:"vector_weight" json:"vector_weight"`
+	KeywordWeight  float64 `yaml:"keyword_weight" json:"keyword_weight"`
+	SiteWeightW    float64 `yaml:"site_weight_w" json:"site_weight_w"`
+	DynamicWeightW float64 `yaml:"dynamic_weight_w" json:"dynamic_weight_w"`
+	TrustWeightW   float64 `yaml:"trust_weight_w" json:"trust_weight_w"`
+	FreshnessW     float64 `yaml:"freshness_w" json:"freshness_w"`
+	SpamPenaltyW   float64 `yaml:"spam_penalty_w" json:"spam_penalty_w"`
+	Hybrid         bool    `yaml:"hybrid" json:"hybrid"`
+	RerankTopN     int     `yaml:"rerank_top_n" json:"rerank_top_n"`
+	SnippetLen     int     `yaml:"snippet_len" json:"snippet_len"`
 }
 
 type EmbeddingConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	BaseURL string `yaml:"base_url"` // OpenAI 兼容 /v1/embeddings
-	APIKey  string `yaml:"api_key"`
-	Model   string `yaml:"model"`
-	Dim     int    `yaml:"dim"`
-	Timeout int    `yaml:"timeout_sec"`
+	Enabled bool `yaml:"enabled"`
+	// Provider：openai（OpenAI 兼容接口，可多节点共用）| local（本节点本地推理）
+	Provider string `yaml:"provider"`
+	BaseURL  string `yaml:"base_url"` // OpenAI 兼容，如 https://api.openai.com/v1
+	APIKey   string `yaml:"api_key"`
+	Model    string `yaml:"model"` // local 为内置模型 ID；openai 为接口模型名
+	Dim      int    `yaml:"dim"`
+	Timeout  int    `yaml:"timeout_sec"`
+	// Threads 本地推理线程数，0 表示自动
+	Threads int `yaml:"threads"`
+	// ModelsDir 本地模型存放目录
+	ModelsDir string `yaml:"models_dir"`
+	// Endpoint：auto（先官方后镜像）| official | mirror
+	Endpoint string `yaml:"endpoint"`
+	// AutoDownload 本地模型缺失时自动下载
+	AutoDownload bool `yaml:"auto_download"`
+	// AutoBackfill 向量模型就绪后自动补齐历史文档
+	AutoBackfill bool `yaml:"auto_backfill"`
+	// BatchSize 索引向量化的批大小
+	BatchSize int `yaml:"batch_size"`
+	// QueryPrefix 覆盖模型自带的查询指令前缀
+	QueryPrefix string `yaml:"query_prefix"`
+}
+
+// NodeEmbedding 是节点级向量配置；nil 表示继承全局（即共用主配置）。
+// 本地部署模型必须写在节点独立配置里，因为模型文件与线程数都是节点本地的。
+type NodeEmbedding struct {
+	Enabled      *bool   `yaml:"enabled" json:"enabled,omitempty"`
+	Provider     *string `yaml:"provider" json:"provider,omitempty"` // local | openai | off
+	Model        *string `yaml:"model" json:"model,omitempty"`
+	BaseURL      *string `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey       *string `yaml:"api_key" json:"api_key,omitempty"`
+	Dim          *int    `yaml:"dim" json:"dim,omitempty"`
+	Threads      *int    `yaml:"threads" json:"threads,omitempty"`
+	AutoDownload *bool   `yaml:"auto_download" json:"auto_download,omitempty"`
 }
 
 type LimitsConfig struct {
-	MaxDBDocsPerNode int `yaml:"max_db_docs_per_node"`
-	MaxRedisDocs     int `yaml:"max_redis_docs"`
-	MaxRedisHot      int `yaml:"max_redis_hot"`
-	CrawlQueueMax    int `yaml:"crawl_queue_max"`
+	MaxDBDocsPerNode int `yaml:"max_db_docs_per_node" json:"max_db_docs_per_node"`
+	MaxRedisDocs     int `yaml:"max_redis_docs" json:"max_redis_docs"`
+	MaxRedisHot      int `yaml:"max_redis_hot" json:"max_redis_hot"`
+	CrawlQueueMax    int `yaml:"crawl_queue_max" json:"crawl_queue_max"`
 	// MaxMemDocs 内存倒排索引的文档上限；超过则检索回落 SQL
-	MaxMemDocs int `yaml:"max_mem_docs"`
+	MaxMemDocs int `yaml:"max_mem_docs" json:"max_mem_docs"`
 }
 
 // NodeOverride 节点级覆盖：只写需要覆盖的字段。
@@ -148,6 +181,8 @@ type NodeOverride struct {
 	PerDomainIntervalMS *int `yaml:"per_domain_interval_ms" json:"per_domain_interval_ms,omitempty"`
 	// MaxPagesPerRun 本节点单次运行抓取上限
 	MaxPagesPerRun *int `yaml:"max_pages_per_run" json:"max_pages_per_run,omitempty"`
+	// Embedding 节点独立向量配置；nil 表示继承全局配置（共用 OpenAI 兼容服务）。
+	Embedding *NodeEmbedding `yaml:"embedding" json:"embedding,omitempty"`
 }
 
 func defaults() *Config {
@@ -177,9 +212,13 @@ func defaults() *Config {
 			SiteWeightW: 1.0, DynamicWeightW: 0.5, TrustWeightW: 1.0, FreshnessW: 0.3, SpamPenaltyW: 2.0,
 			Hybrid: true, RerankTopN: 100, SnippetLen: 160,
 		},
-		Embedding: EmbeddingConfig{Enabled: false, BaseURL: "https://api.openai.com/v1", Model: "text-embedding-3-small", Dim: 1536, Timeout: 20},
-		Limits:    LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, CrawlQueueMax: 500000, MaxMemDocs: 200000},
-		Nodes:     map[string]NodeOverride{},
+		Embedding: EmbeddingConfig{
+			Enabled: false, Provider: "openai", BaseURL: "https://api.openai.com/v1",
+			Model: "text-embedding-3-small", Dim: 1536, Timeout: 20,
+			ModelsDir: "data/models", Endpoint: "auto", AutoDownload: true, AutoBackfill: true, BatchSize: 8,
+		},
+		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, CrawlQueueMax: 500000, MaxMemDocs: 200000},
+		Nodes:  map[string]NodeOverride{},
 	}
 }
 
@@ -221,6 +260,36 @@ func (c *Config) normalize() {
 	if c.Cluster.IdentityFile == "" {
 		c.Cluster.IdentityFile = "data/node_identity.json"
 	}
+	if c.Embedding.Provider == "" {
+		c.Embedding.Provider = "openai"
+	}
+	if c.Embedding.ModelsDir == "" {
+		c.Embedding.ModelsDir = "data/models"
+	}
+	if c.Embedding.Endpoint == "" {
+		c.Embedding.Endpoint = "auto"
+	}
+	if c.Embedding.BatchSize <= 0 {
+		c.Embedding.BatchSize = 8
+	}
+	c.embeddingBase = c.Embedding
+}
+
+// SetGlobalEmbedding 更新全局向量配置（管理后台保存时调用）。
+func (c *Config) SetGlobalEmbedding(e EmbeddingConfig) {
+	if e.Provider == "" {
+		e.Provider = "openai"
+	}
+	if e.ModelsDir == "" {
+		e.ModelsDir = "data/models"
+	}
+	if e.Endpoint == "" {
+		e.Endpoint = "auto"
+	}
+	if e.BatchSize <= 0 {
+		e.BatchSize = 8
+	}
+	c.embeddingBase = e
 }
 
 func randToken(n int) string {
@@ -232,6 +301,57 @@ func randToken(n int) string {
 	}
 	return string(b)
 }
+
+// EmbeddingFor 计算某节点最终生效的向量配置：nil 表示继承全局。
+func (c *Config) EmbeddingFor(o NodeOverride) EmbeddingConfig {
+	return EmbeddingFrom(c.embeddingBase, o)
+}
+
+// EmbeddingFrom 以给定全局配置为基线，叠加节点独立配置。
+func EmbeddingFrom(base EmbeddingConfig, o NodeOverride) EmbeddingConfig {
+	e := base
+	if o.Embedding == nil {
+		return e
+	}
+	ne := o.Embedding
+	if ne.Enabled != nil {
+		e.Enabled = *ne.Enabled
+	}
+	if ne.Provider != nil {
+		switch strings.ToLower(*ne.Provider) {
+		case "off", "none", "disabled":
+			e.Enabled = false
+		case "local":
+			e.Provider = "local"
+			e.Enabled = true
+		case "openai":
+			e.Provider = "openai"
+			e.Enabled = true
+		}
+	}
+	if ne.Model != nil {
+		e.Model = *ne.Model
+	}
+	if ne.BaseURL != nil {
+		e.BaseURL = *ne.BaseURL
+	}
+	if ne.APIKey != nil {
+		e.APIKey = *ne.APIKey
+	}
+	if ne.Dim != nil {
+		e.Dim = *ne.Dim
+	}
+	if ne.Threads != nil {
+		e.Threads = *ne.Threads
+	}
+	if ne.AutoDownload != nil {
+		e.AutoDownload = *ne.AutoDownload
+	}
+	return e
+}
+
+// GlobalEmbedding 返回全局（共用）向量配置。
+func (c *Config) GlobalEmbedding() EmbeddingConfig { return c.embeddingBase }
 
 // ApplyNodeOverride 将节点级配置覆盖到主配置副本上。
 func (c *Config) ApplyNodeOverride(nodeID string) {
@@ -271,6 +391,7 @@ func (c *Config) ApplyValues(o NodeOverride) {
 	if o.MaxPagesPerRun != nil && *o.MaxPagesPerRun >= 0 {
 		c.Crawler.MaxPagesPerRun = *o.MaxPagesPerRun
 	}
+	c.Embedding = c.EmbeddingFor(o)
 	if len(o.Headers) > 0 {
 		if c.Crawler.DefaultHeaders == nil {
 			c.Crawler.DefaultHeaders = map[string]string{}
@@ -297,6 +418,11 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"headers":                c.Crawler.DefaultHeaders,
 		"max_db_docs":            c.Limits.MaxDBDocsPerNode,
 		"max_redis_docs":         c.Limits.MaxRedisDocs,
+		"embedding_enabled":      c.Embedding.Enabled,
+		"embedding_provider":     c.Embedding.Provider,
+		"embedding_model":        c.Embedding.Model,
+		"embedding_dim":          c.Embedding.Dim,
+		"embedding_threads":      c.Embedding.Threads,
 	}
 }
 
@@ -304,6 +430,7 @@ func (c *Config) SelfConfig() map[string]interface{} {
 type RuntimeConfig struct {
 	Search         *SearchConfig     `json:"search,omitempty"`
 	Limits         *LimitsConfig     `json:"limits,omitempty"`
+	Embedding      *EmbeddingConfig  `json:"embedding,omitempty"`
 	CrawlerMode    *string           `json:"crawler_mode,omitempty"`
 	ProxyGroup     *string           `json:"proxy_group,omitempty"`
 	CrawlerEnabled *bool             `json:"crawler_enabled,omitempty"`
@@ -324,6 +451,9 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if rc.Limits != nil {
 		c.Limits = *rc.Limits
 	}
+	if rc.Embedding != nil {
+		c.SetGlobalEmbedding(*rc.Embedding)
+	}
 	if rc.CrawlerMode != nil {
 		c.Crawler.Mode = *rc.CrawlerMode
 	}
@@ -340,8 +470,9 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 }
 
 func (c *Config) RuntimeJSON() string {
+	base := c.embeddingBase
 	rc := RuntimeConfig{
-		Search: &c.Search, Limits: &c.Limits,
+		Search: &c.Search, Limits: &c.Limits, Embedding: &base,
 		CrawlerMode: &c.Crawler.Mode, ProxyGroup: &c.Crawler.ProxyGroup,
 		CrawlerEnabled: &c.Crawler.Enabled, DefaultHeaders: c.Crawler.DefaultHeaders,
 	}

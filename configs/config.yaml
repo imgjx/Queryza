@@ -96,12 +96,25 @@ search:
   snippet_len: 160
 
 embedding:
-  enabled: false          # 打开后使用 OpenAI 兼容接口生成向量
+  enabled: true
+  # provider: openai（OpenAI 兼容接口，多节点可共用）| local（本节点本地推理）
+  # 共用配置只适合 openai；要把某个节点切成本地部署，写到该节点的 nodes.<id>.embedding 里
+  provider: local
+  # openai：接口地址 / 密钥 / 模型名 / 维度
   base_url: "https://api.openai.com/v1"
   api_key: ""
-  model: "text-embedding-3-small"
-  dim: 1536
+  model: "awaembdding-v1-flash"
+  dim: 256
   timeout_sec: 20
+  # local：内置模型目录只有三个，顺序固定
+  #   awaembdding-v1-flash（256 维，轻量推荐）/ bge-zh-small（512 维）/ m3e（512 维）
+  models_dir: data/models
+  threads: 8              # 0 = GOMAXPROCS
+  endpoint: auto          # auto（先官方后镜像）| official | mirror
+  auto_download: true     # 模型缺失时自动下载
+  auto_backfill: true     # 模型就绪后自动补齐历史文档向量
+  batch_size: 8
+  query_prefix: ""        # 留空用模型自带查询指令（BGE 系列）
 
 limits:
   max_db_docs_per_node: 1000000

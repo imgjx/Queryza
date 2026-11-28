@@ -153,8 +153,8 @@ tbody tr:last-child td{border-bottom:none}
 .node-card .top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px}
 .node-card .nm{font-size:15px;font-weight:600}
 .node-card .addr{font-size:11.5px;color:var(--muted);margin-top:3px}
-.node-metrics{display:flex;gap:22px;font-size:12.5px;color:var(--muted)}
-.node-metrics b{display:block;color:var(--text);font-size:16px;font-weight:700;margin-bottom:2px}
+.node-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:13px 10px;font-size:11.5px;color:var(--muted)}
+.node-metrics b{display:block;color:var(--text);font-size:15px;font-weight:700;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sug{position:absolute;top:calc(100% + 6px);left:0;right:0;background:#fff;border:1px solid var(--line);
   border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.12);z-index:20;overflow:hidden}
 .sug-item{padding:9px 14px;font-size:13px;cursor:pointer}
@@ -187,6 +187,36 @@ tbody tr:last-child td{border-bottom:none}
   .main{margin-left:0}
   .content{padding:18px}
 }
+
+/* ---------- 语言切换 / 向量模型 ---------- */
+.lang-switch{display:inline-flex;align-items:center;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);
+  border-radius:9px;padding:2px;gap:2px}
+.lang-switch button{border:none;background:transparent;color:#94a3b8;font-size:11.5px;font-weight:600;
+  padding:4px 9px;border-radius:7px;line-height:1.4}
+.lang-switch button.on{background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;box-shadow:0 3px 10px rgba(99,102,241,.4)}
+.lang-switch.light{background:#fff;border-color:var(--line);box-shadow:0 4px 14px rgba(15,23,42,.06)}
+.lang-switch.light button{color:var(--muted)}
+.lang-switch.light button.on{color:#fff}
+.brand-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:20px 16px 16px}
+.brand-row .brand{padding:0}
+.login-lang{position:fixed;top:18px;right:22px;z-index:5}
+.badge.red{background:#fef2f2;color:#dc2626}
+.model-card{position:relative;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;transition:.16s}
+.model-card .mc-st{position:absolute;top:13px;right:13px}
+.model-card .mc-desc{flex:1}
+.model-card:hover{border-color:#c7d2fe;box-shadow:0 8px 24px rgba(79,70,229,.08)}
+.model-card .lnk{color:var(--brand);font-size:12px;font-weight:600}
+.model-card .lnk:hover{text-decoration:underline}
+.model-card .dim{font-size:12px;color:var(--muted)}
+.model-card .dim b{color:var(--text);font-size:14px}
+.emb-status{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.emb-vec{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:#0b1220;color:#a5b4fc;
+  border-radius:10px;padding:10px 12px;overflow:auto;white-space:nowrap}
+.seg{display:inline-flex;background:#f1f5f9;border-radius:9px;padding:3px;gap:2px}
+.seg button{border:none;background:transparent;padding:6px 12px;border-radius:7px;font-size:12.5px;color:var(--muted);font-weight:600}
+.seg button.on{background:#fff;color:var(--text);box-shadow:0 1px 3px rgba(15,23,42,.12)}
+.modal .sec-title{font-size:12px;font-weight:700;letter-spacing:.4px;color:var(--muted);text-transform:uppercase;
+  margin:18px 0 8px;padding-top:14px;border-top:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -194,6 +224,10 @@ tbody tr:last-child td{border-bottom:none}
 
   <!-- 登录 -->
   <div class="login-wrap" v-if="!token">
+    <div class="lang-switch login-lang">
+      <button :class="{on:lang==='zh'}" @click="setLang('zh')">中文</button>
+      <button :class="{on:lang==='en'}" @click="setLang('en')">EN</button>
+    </div>
     <div class="login-card">
       <div class="login-logo">
         <div class="logo-mark">
@@ -215,11 +249,17 @@ tbody tr:last-child td{border-bottom:none}
   <!-- 主布局 -->
   <div class="layout" v-else>
     <aside class="sidebar" :class="{open:sideOpen}">
-      <div class="brand">
-        <div class="logo-mark">
-          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <div class="brand-row">
+        <div class="brand">
+          <div class="logo-mark">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </div>
+          <div><h1>Queryza</h1><p>Search Console</p></div>
         </div>
-        <div><h1>Queryza</h1><p>Search Console</p></div>
+        <div class="lang-switch">
+          <button :class="{on:lang==='zh'}" @click="setLang('zh')">中</button>
+          <button :class="{on:lang==='en'}" @click="setLang('en')">EN</button>
+        </div>
       </div>
       <nav class="nav">
         <div class="nav-group" v-for="g in menu" :key="g.title">
@@ -511,11 +551,12 @@ tbody tr:last-child td{border-bottom:none}
                   {{ n.status==='online'?'在线':(n.status==='disabled'?'待加入':'离线') }}</span>
               </div>
               <div class="node-metrics">
-                <div><b>{{ fmt(n.doc_count) }}</b>文档</div>
-                <div><b>{{ (nodeMeta.primary_counts||{})[n.node_id] || 0 }}</b>分片</div>
-                <div><b>{{ n.weight }}</b>权重</div>
-                <div><b>{{ nodeCfg(n).concurrency || '—' }}</b>并发线程</div>
-                <div><b class="mono" style="font-size:12px">{{ n.last_ip || '—' }}</b>来源 IP</div>
+                <div><b>{{ fmt(n.doc_count) }}</b> 文档</div>
+                <div><b>{{ (nodeMeta.primary_counts||{})[n.node_id] || 0 }}</b> 分片</div>
+                <div><b>{{ n.weight }}</b> 权重</div>
+                <div><b>{{ nodeCfg(n).concurrency || '—' }}</b> 并发线程</div>
+                <div><b class="mono" style="font-size:12px">{{ nodeEmb(n).model || '—' }}</b> 向量</div>
+                <div><b class="mono" style="font-size:12px">{{ n.last_ip || '—' }}</b> 来源 IP</div>
               </div>
               <div class="row" style="margin-top:14px;gap:8px">
                 <button class="btn sm" @click="openNodeCfg(n)">独立配置</button>
@@ -595,7 +636,7 @@ tbody tr:last-child td{border-bottom:none}
                 <tr v-for="r in filteredRules" :key="r.id">
                   <td>
                     <div style="font-weight:600">{{ r.name }}</div>
-                    <div class="mono" style="font-size:11.5px;color:var(--muted)">{{ r.id }} · {{ r.domains ? r.domains+' 域名' : '' }}{{ r.gens ? ' · '+r.gens+' 指纹' : '' }}</div>
+                    <div style="font-size:11.5px;color:var(--muted)"><span class="mono">{{ r.id }}</span><span v-if="r.domains"> · </span><span v-if="r.domains">{{ r.domains }} 域名</span><span v-if="r.domains && r.gens"> · </span><span v-if="r.gens">{{ r.gens }} 指纹</span></div>
                   </td>
                   <td><span class="badge gray">{{ r.kind }}</span></td>
                   <td class="mono">{{ r.priority }}</td>
@@ -642,7 +683,7 @@ tbody tr:last-child td{border-bottom:none}
                 <span>得分 <b>{{ Number(h.score).toFixed(4) }}</b></span>
                 <span>BM25 <b>{{ Number(h.bm25).toFixed(4) }}</b></span>
                 <span v-if="h.vector">向量 <b>{{ Number(h.vector).toFixed(4) }}</b></span>
-                <span>站点权重 <b>{{ h.site_weight }}</b></span>
+                <span>站点权重 <b>{{ Number(h.site_weight).toFixed(2) }}</b></span>
                 <span>来源 <b>{{ h.source }}</b></span>
               </div>
             </div>
@@ -653,6 +694,139 @@ tbody tr:last-child td{border-bottom:none}
               <span>第 {{ searchRes.page || 1 }} / {{ Math.max(1, searchRes.pages || 1) }} 页</span>
               <button class="btn sm" @click="doSearch((searchRes.page||1)+1)" :disabled="(searchRes.page||1)>=(searchRes.pages||1)">下一页</button>
               <button class="btn sm" @click="doSearch(searchRes.pages||1)" :disabled="(searchRes.page||1)>=(searchRes.pages||1)">末页</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 向量模型 -->
+        <section v-if="page==='embedding'">
+          <div class="page-head">
+            <div><h2>向量模型</h2><p>本地推理与 OpenAI 兼容接口；本地模型按节点独立配置，未单独配置的节点继承全局（共用）配置</p></div>
+            <div class="row" style="gap:8px">
+              <button class="btn" @click="loadEmbedding" :disabled="embLoading">
+                <span v-if="embLoading" class="spin" style="border-color:#cbd5e1;border-top-color:#6366f1"></span>{{ embLoading?'加载中…':'刷新' }}
+              </button>
+              <button class="btn primary" @click="backfillEmb" :disabled="embBusyBackfill || (embeddingData.backfill&&embeddingData.backfill.running)">
+                {{ (embeddingData.backfill&&embeddingData.backfill.running)?'正在补齐…':'补齐历史向量' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="grid cards" style="margin-bottom:16px">
+            <div class="card stat">
+              <div><div class="num" style="font-size:19px">{{ embStateText(embeddingData.status.state) }}</div><div class="lbl">当前节点状态</div></div>
+              <div class="ico i3" v-html="ICONS.spark"></div>
+            </div>
+            <div class="card stat">
+              <div><div class="num mono" style="font-size:17px">{{ embeddingData.status.model_name || embeddingData.status.model || '—' }}</div><div class="lbl">当前模型 · {{ embeddingData.status.dim || 0 }} 维</div></div>
+              <div class="ico i1" v-html="ICONS.docs"></div>
+            </div>
+            <div class="card stat">
+              <div><div class="num">{{ fmt(embeddingData.docs_embedded) }}</div><div class="lbl">已向量化 / {{ fmt(embeddingData.docs_total) }} 篇</div></div>
+              <div class="ico i2" v-html="ICONS.activity"></div>
+            </div>
+            <div class="card stat">
+              <div><div class="num">{{ embCoverage }}%</div><div class="lbl">向量覆盖率</div></div>
+              <div class="ico i4" v-html="ICONS.crawl"></div>
+            </div>
+          </div>
+
+          <div class="panel" style="margin-bottom:16px">
+            <div class="panel-head"><h3>内置模型</h3><span class="sub">模型文件按需从 Hugging Face 官方 / hf-mirror 下载；本地模型只在节点独立配置中启用</span></div>
+            <div class="panel-body">
+              <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(290px,1fr))">
+                <div class="model-card" v-for="m in embeddingData.models" :key="m.spec.id">
+                  <div class="row" style="gap:7px;padding-right:78px;min-height:24px">
+                    <b style="font-size:14.5px">{{ m.spec.name }}</b>
+                  </div>
+                  <span class="badge mc-st" :class="m.downloaded?'ok':'gray'">{{ m.downloaded?'已下载':'未下载' }}</span>
+                  <div style="min-height:22px;margin:5px 0 2px">
+                    <span class="badge red" v-if="m.spec.tip">{{ isEN()?m.spec.tip_en:m.spec.tip }}</span>
+                  </div>
+                  <p class="muted mc-desc" style="font-size:12.5px;line-height:1.65;min-height:42px;margin:9px 0 10px">{{ isEN()?m.spec.desc_en:m.spec.desc }}</p>
+                  <div class="row" style="gap:14px">
+                    <span class="dim"><b>{{ m.spec.dim }}</b> 维</span>
+                    <span class="dim"><b>{{ m.spec.size_mb }}</b> MB</span>
+                    <span class="dim mono">{{ m.spec.pooling }}</span>
+                    <a class="lnk" :href="m.spec.url" target="_blank" rel="noopener">开源地址 ↗</a>
+                  </div>
+                  <div class="row" style="margin-top:13px;justify-content:space-between">
+                    <button class="btn sm" @click="downloadModel(m.spec.id)" :disabled="m.downloaded || embBusy[m.spec.id]">
+                      {{ m.downloaded ? '已就绪' : (embBusy[m.spec.id] ? '下载中…' : '下载到本节点') }}
+                    </button>
+                    <span class="muted mono" style="font-size:10.5px">{{ m.spec.repo }}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="row" v-if="embeddingData.status.state==='downloading'||embeddingData.status.state==='loading'" style="margin-top:16px">
+                <div style="flex:1">
+                  <div class="row" style="justify-content:space-between;font-size:12px;margin-bottom:6px">
+                    <span class="muted">{{ embeddingData.status.message || '正在准备模型' }} <span v-if="embeddingData.status.current_file">· {{ embeddingData.status.current_file }}</span></span>
+                    <span class="muted">{{ Math.round(embeddingData.status.progress||0) }}%</span>
+                  </div>
+                  <div class="progress"><i :style="{width:(embeddingData.status.progress||0)+'%'}"></i></div>
+                </div>
+              </div>
+              <p class="muted" style="font-size:12px;margin:14px 0 0" v-if="embeddingData.status.error">最近错误：{{ embeddingData.status.error }}</p>
+            </div>
+          </div>
+
+          <div class="grid" style="grid-template-columns:1.25fr 1fr">
+            <div class="panel">
+              <div class="panel-head"><h3>节点向量状态</h3><span class="sub">每个节点独立上报，点「节点 → 独立配置」可单独设置</span></div>
+              <div class="panel-body" style="padding:0">
+                <table>
+                  <thead><tr><th>节点</th><th>状态</th><th>模型</th><th>维度</th><th>线程</th><th>说明</th></tr></thead>
+                  <tbody>
+                    <tr v-for="n in embeddingData.nodes" :key="n.node_id">
+                      <td style="white-space:nowrap"><b>{{ n.name || n.node_id }}</b><div class="muted" style="font-size:11px"><span class="mono">{{ n.node_id }}</span><span v-if="n.is_self"> · 本节点</span></div></td>
+                      <td><span class="badge" :class="embStateClass(n.embedding.state)">{{ embStateText(n.embedding.state) }}</span></td>
+                      <td class="mono" style="font-size:11px;line-height:1.35">{{ n.embedding.model_name || n.embedding.model || '—' }}</td>
+                      <td class="mono">{{ n.embedding.dim || '—' }}</td>
+                      <td class="mono">{{ n.embedding.threads || '—' }}</td>
+                      <td class="muted" style="font-size:12px;max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+                          :title="n.embedding.error || n.embedding.message || (n.status==='online'?'':'节点离线')">{{ n.embedding.error || (n.embedding.state==='ready' ? '' : (n.embedding.message || (n.status==='online'?'':'节点离线'))) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div v-if="!embeddingData.nodes || !embeddingData.nodes.length" class="empty">暂无节点</div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head"><h3>向量测试</h3><span class="sub">用当前模型实测维度、耗时与相似度</span></div>
+              <div class="panel-body">
+                <div class="field"><label>文本 A（按查询方式编码）</label>
+                  <input class="input" v-model="embText1" placeholder="例如：人工智能大模型"></div>
+                <div class="field"><label>文本 B（可选，计算余弦相似度）</label>
+                  <input class="input" v-model="embText2" placeholder="例如：AI 大语言模型"></div>
+                <div class="row" style="justify-content:space-between">
+                  <span class="muted" style="font-size:12px">缓存命中 {{ fmt(embeddingData.status.cache_hit) }} / 未命中 {{ fmt(embeddingData.status.cache_miss) }}</span>
+                  <button class="btn primary sm" @click="runEmbTest" :disabled="embTesting">
+                    <span v-if="embTesting" class="spin"></span>{{ embTesting?'计算中…':'开始测试' }}
+                  </button>
+                </div>
+                <div v-if="embTest" style="margin-top:14px">
+                  <div class="row" style="gap:18px;font-size:12.5px;margin-bottom:10px">
+                    <span>维度 <b class="mono">{{ embTest.dim }}</b></span>
+                    <span>耗时 <b class="mono">{{ embTest.took_ms }}ms</b></span>
+                    <span v-if="embTest.cosine!==undefined">相似度 <b class="mono" :style="{color:embTest.cosine>0.6?'#059669':'#d97706'}">{{ embTest.cosine }}</b></span>
+                  </div>
+                  <div class="emb-vec">[{{ (embTest.preview||[]).join(', ') }}, …]</div>
+                </div>
+                <div v-else class="empty" style="padding:26px 0 8px">选择一段文本，看看它被编码成什么</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" style="margin-top:16px" v-if="embeddingData.backfill && (embeddingData.backfill.running || embeddingData.backfill.total)">
+            <div class="panel-head"><h3>历史向量补齐</h3><span class="sub">{{ embeddingData.backfill.running?'进行中':'已结束' }}</span></div>
+            <div class="panel-body">
+              <div class="row" style="justify-content:space-between;font-size:12px;margin-bottom:6px">
+                <span class="muted">已完成 {{ fmt(embeddingData.backfill.done) }} / {{ fmt(embeddingData.backfill.total) }}</span>
+                <span class="muted">{{ embBackfillPct }}%</span>
+              </div>
+              <div class="progress"><i :style="{width:embBackfillPct+'%'}"></i></div>
             </div>
           </div>
         </section>
@@ -735,16 +909,29 @@ tbody tr:last-child td{border-bottom:none}
               </div>
             </div>
 
-            <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>向量模型</h3><span class="sub">OpenAI 兼容接口</span></div>
+            <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>向量模型（全局 / 共用）</h3><span class="sub">默认继承给所有节点；本地模型请在「节点 → 独立配置」里单独设置</span></div>
               <div class="panel-body">
-                <div class="kv" style="grid-template-columns:120px 1fr">
-                  <dt>状态</dt><dd><span class="badge" :class="config.embedding.enabled?'ok':'gray'">{{ config.embedding.enabled?'已启用':'未启用' }}</span></dd>
-                  <dt>接口地址</dt><dd class="mono">{{ config.embedding.base_url }}</dd>
-                  <dt>模型</dt><dd class="mono">{{ config.embedding.model }}</dd>
-                  <dt>维度</dt><dd class="mono">{{ config.embedding.dim }}</dd>
-                  <dt>密钥</dt><dd>{{ config.embedding.api_key_set?'已配置':'未配置' }}</dd>
+                <label class="row" style="font-size:13px;margin-bottom:12px"><input type="checkbox" v-model="config.embedding.enabled"> 启用向量检索（关键词 + 向量混合）</label>
+                <div class="row">
+                  <div class="field" style="flex:2"><label>接口地址（OpenAI 兼容 /v1）</label>
+                    <input class="input" v-model="config.embedding.base_url" placeholder="https://api.openai.com/v1"></div>
+                  <div class="field" style="flex:1"><label>模型名</label>
+                    <input class="input" v-model="config.embedding.model" placeholder="text-embedding-3-small"></div>
+                  <div class="field" style="width:110px"><label>维度</label>
+                    <input class="input" type="number" v-model.number="config.embedding.dim"></div>
                 </div>
-                <p class="muted" style="font-size:12px;margin:12px 0 0">在 configs/config.yaml 的 embedding 段配置 base_url / api_key / model 后重启生效。</p>
+                <div class="row">
+                  <div class="field" style="flex:2"><label>API 密钥</label>
+                    <input class="input" type="password" v-model="config.embedding.api_key" :placeholder="config.embedding.api_key_set?'已配置，留空不修改':'未配置'"></div>
+                  <div class="field" style="width:120px"><label>超时（秒）</label>
+                    <input class="input" type="number" v-model.number="config.embedding.timeout_sec"></div>
+                  <div class="field" style="width:120px"><label>批大小</label>
+                    <input class="input" type="number" v-model.number="config.embedding.batch_size"></div>
+                </div>
+                <p class="muted" style="font-size:12px;margin:2px 0 0">
+                  共用配置推荐 OpenAI 兼容服务（多节点可复用）；本地部署模型必须到各节点的「独立配置」里选择，模型文件与线程数按节点生效。
+                  当前生效：<b>{{ (embeddingData.status&&embeddingData.status.model) || '—' }}</b>
+                </p>
               </div>
             </div>
           </div>
@@ -817,7 +1004,59 @@ tbody tr:last-child td{border-bottom:none}
       </div>
       <div class="field"><label>自定义请求头（JSON，留空继承全局）</label>
         <textarea class="input" rows="3" v-model="nodeCfgForm.headersText" placeholder='{"User-Agent":"Mozilla/5.0 ..."}' style="font-family:var(--mono);font-size:12px"></textarea></div>
-      <div class="row" style="justify-content:flex-end;margin-top:8px">
+
+      <div class="sec-title">向量模型</div>
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <div class="seg">
+          <button :class="{on:nodeCfgForm.embMode==='inherit'}" @click="nodeCfgForm.embMode='inherit'">继承全局</button>
+          <button :class="{on:nodeCfgForm.embMode==='custom'}" @click="nodeCfgForm.embMode='custom'">本节点独立</button>
+        </div>
+        <span class="badge" :class="embStateClass(nodeCfgStatus.state)">{{ embStateText(nodeCfgStatus.state) }}</span>
+      </div>
+      <p class="muted" style="font-size:12px;margin:9px 0 0" v-if="nodeCfgForm.embMode==='inherit'">
+        共用主配置：{{ nodeCfgEmbGlobal.provider==='local' ? '本地' : 'OpenAI 兼容' }} · {{ nodeCfgEmbGlobal.model || '—' }}
+        <span v-if="nodeCfgEmbGlobal.base_url" class="mono"> · {{ nodeCfgEmbGlobal.base_url }}</span>。
+        本地部署请切到「本节点独立」，模型文件与线程数按节点单独设置。
+      </p>
+      <template v-else>
+        <div class="row" style="margin-top:10px">
+          <div class="field" style="flex:1"><label>部署方式</label>
+            <select class="input" v-model="nodeCfgForm.embProvider">
+              <option value="local">本地部署（本机 CPU 推理）</option>
+              <option value="openai">OpenAI 兼容接口</option>
+            </select></div>
+          <div class="field" style="width:120px"><label>推理线程</label>
+            <input class="input" type="number" min="1" max="64" v-model.number="nodeCfgForm.embThreads" placeholder="自动"></div>
+        </div>
+        <template v-if="nodeCfgForm.embProvider==='local'">
+          <div class="field"><label>内置模型</label>
+            <select class="input" v-model="nodeCfgForm.embModel">
+              <option v-for="m in nodeCfgModels" :key="m.spec.id" :value="m.spec.id">
+                {{ m.spec.name }} · {{ m.spec.dim }} 维 · {{ m.spec.size_mb }}MB{{ m.downloaded?' · 已下载':'' }}{{ m.spec.tip?' · '+m.spec.tip:'' }}
+              </option>
+            </select>
+          </div>
+          <div class="row" style="justify-content:space-between">
+            <label class="row" style="font-size:12.5px"><input type="checkbox" v-model="nodeCfgForm.embAutoDownload"> 缺失时自动下载模型</label>
+            <span class="muted" style="font-size:11.5px">自动判断网络：优先官方，失败走 hf-mirror</span>
+          </div>
+        </template>
+        <template v-else>
+          <div class="field"><label>接口地址（OpenAI 兼容）</label>
+            <input class="input" v-model="nodeCfgForm.embBaseUrl" placeholder="https://api.openai.com/v1"></div>
+          <div class="row">
+            <div class="field" style="flex:1"><label>模型名</label>
+              <input class="input" v-model="nodeCfgForm.embModel" placeholder="text-embedding-3-small"></div>
+            <div class="field" style="width:110px"><label>维度</label>
+              <input class="input" type="number" v-model.number="nodeCfgForm.embDim" placeholder="1536"></div>
+          </div>
+          <div class="field"><label>API 密钥（留空沿用已保存）</label>
+            <input class="input" type="password" v-model="nodeCfgForm.embApiKey" :placeholder="nodeCfgEmbGlobal.api_key_set?'已配置，留空不修改':'未配置'"></div>
+        </template>
+        <p class="muted" v-if="nodeCfgStatus.error" style="font-size:12px;margin:4px 0 0">最近错误：{{ nodeCfgStatus.error }}</p>
+      </template>
+
+      <div class="row" style="justify-content:flex-end;margin-top:18px">
         <button class="btn" @click="showNodeCfg=false">取消</button>
         <button class="btn primary" @click="saveNodeCfg">保存配置</button>
       </div>
@@ -926,6 +1165,7 @@ const menu = [
   ]},
   { title:'检索', items:[
     {key:'search',label:'搜索测试',icon:'search'},
+    {key:'embedding',label:'向量模型',icon:'spark'},
     {key:'queryLogs',label:'查询日志',icon:'activity'}
   ]},
   { title:'系统', items:[
@@ -936,7 +1176,505 @@ const menu = [
 
 const crumbMap = {overview:'概览 / 系统概览',docs:'数据管理 / 文档库',seeds:'数据管理 / 种子站点',hot:'数据管理 / 热门查询',
   crawl:'抓取 / 任务控制',crawlLogs:'抓取 / 抓取日志',rules:'抓取 / 清洗规则',nodes:'集群 / 节点',assign:'集群 / 域名分配',
-  search:'检索 / 搜索测试',queryLogs:'检索 / 查询日志',config:'系统 / 系统配置',keys:'系统 / API 密钥'};
+  search:'检索 / 搜索测试',embedding:'检索 / 向量模型',queryLogs:'检索 / 查询日志',config:'系统 / 系统配置',keys:'系统 / API 密钥'};
+
+
+// ---------------------------------------------------------------------------
+// 多语言：以中文原文为 msgid 的运行时消息目录（gettext 风格）。
+// 默认跟随浏览器语言：中文环境用中文，其它一律英文；选择会写入 localStorage。
+// 之所以不把 300 多处模板全部改成 t('key')，是因为后台是单文件 Vue 页面，
+// 运行时目录能在不破坏模板结构的前提下覆盖静态文案、插值片段与属性占位符。
+// ---------------------------------------------------------------------------
+const I18N = (function(){
+  const EN = {
+  "概览": "Overview",
+  "数据管理": "Data",
+  "抓取": "Crawling",
+  "集群": "Cluster",
+  "检索": "Search",
+  "系统": "System",
+  "系统概览": "Overview",
+  "文档库": "Documents",
+  "种子站点": "Seed sites",
+  "热门查询": "Top queries",
+  "任务控制": "Crawl control",
+  "抓取日志": "Crawl logs",
+  "清洗规则": "Cleaning rules",
+  "节点": "Nodes",
+  "域名分配": "Domain assignment",
+  "搜索测试": "Search test",
+  "向量模型": "Vector models",
+  "查询日志": "Query logs",
+  "系统配置": "Settings",
+  "API 密钥": "API keys",
+  "概览 / 系统概览": "Overview / Overview",
+  "数据管理 / 文档库": "Data / Documents",
+  "数据管理 / 种子站点": "Data / Seed sites",
+  "数据管理 / 热门查询": "Data / Top queries",
+  "抓取 / 任务控制": "Crawling / Crawl control",
+  "抓取 / 抓取日志": "Crawling / Crawl logs",
+  "抓取 / 清洗规则": "Crawling / Cleaning rules",
+  "集群 / 节点": "Cluster / Nodes",
+  "集群 / 域名分配": "Cluster / Domain assignment",
+  "检索 / 搜索测试": "Search / Search test",
+  "检索 / 向量模型": "Search / Vector models",
+  "检索 / 查询日志": "Search / Query logs",
+  "系统 / 系统配置": "System / Settings",
+  "系统 / API 密钥": "System / API keys",
+  "分布式搜索引擎控制台": "Distributed search console",
+  "管理员账号": "Admin user",
+  "密码": "Password",
+  "登 录": "Sign in",
+  "登录中…": "Signing in…",
+  "登录失败": "Sign-in failed",
+  "登录已过期": "Session expired",
+  "退出": "Sign out",
+  "节点在线": "nodes online",
+  "索引规模、抓取进度与集群状态一览": "Index size, crawl progress and cluster health",
+  "刷新": "Refresh",
+  "已索引文档": "Indexed docs",
+  "覆盖域名": "Domains",
+  "待抓队列": "Queued",
+  "今日抓取": "Fetched today",
+  "今日检索": "Queries today",
+  "检索模式": "Search mode",
+  "混合": "Hybrid",
+  "关键词": "Keyword",
+  "抓取任务": "Crawl job",
+  "运行中": "Running",
+  "已停止": "Stopped",
+  "模式": "Mode",
+  "全网爬取": "Full web",
+  "定向爬取": "Targeted",
+  "已抓取": "Fetched",
+  "已索引": "Indexed",
+  "失败": "Failed",
+  "新发现": "Discovered",
+  "队列完成": "Completed",
+  "队列处理进度": "Queue progress",
+  "启动抓取": "Start crawl",
+  "停止": "Stop",
+  "最近错误：": "Last error: ",
+  "实时": "Live",
+  "暂无查询数据": "No query data yet",
+  "今日新增": "Added today",
+  "平均长度（词）": "Avg length (tokens)",
+  "域名数": "Domains",
+  "文档数": "Docs",
+  "今日用量": "Today's usage",
+  "查询词": "Query",
+  "次数": "Count",
+  "排名": "Rank",
+  "得分": "Score",
+  "耗时": "Took",
+  "结果数": "Results",
+  "向量": "Vector",
+  "来源": "Source",
+  "文档": "Docs",
+  "条": "",
+  "条结果 · 第": "results · page",
+  "页 · 共": "of",
+  "第": "Page",
+  "按节点查看已抓取并建立索引的页面": "Browse indexed pages by node",
+  "本节点": "This node",
+  "（离线）": " (offline)",
+  "搜索标题、URL 或域名…": "Search title, URL or domain…",
+  "该节点文档": "Docs on this node",
+  "大小": "Size",
+  "标题": "Title",
+  "域名": "Domain",
+  "抓取时间": "Fetched",
+  "操作": "Actions",
+  "没有匹配的文档": "No matching documents",
+  "该节点没有文档": "No documents on this node",
+  "首页": "First",
+  "上一页": "Prev",
+  "下一页": "Next",
+  "末页": "Last",
+  "10 条/页": "10 / page",
+  "20 条/页": "20 / page",
+  "50 条/页": "50 / page",
+  "100 条/页": "100 / page",
+  "暂无数据": "No data",
+  "暂无记录": "No records",
+  "暂无日志": "No logs yet",
+  "暂无种子": "No seeds yet",
+  "暂无节点": "No nodes yet",
+  "加载中…": "Loading…",
+  "新增种子": "Add seed",
+  "站点名称": "Site name",
+  "分类": "Category",
+  "权重": "Weight",
+  "深度": "Depth",
+  "同时加入抓取队列": "Add to crawl queue",
+  "保存种子": "Save seed",
+  "种子列表": "Seeds",
+  "URL（每行一个）": "URL (one per line)",
+  "名称": "Name",
+  "值": "Value",
+  "添加": "Add",
+  "如：社区 / 资讯": "e.g. community / news",
+  "如：生产环境 / 测试": "e.g. production / test",
+  "启动、停止抓取并查看队列状态": "Start/stop crawling and inspect the queue",
+  "手动入队": "Manual enqueue",
+  "加入队列": "Enqueue",
+  "队列统计": "Queue stats",
+  "待处理": "Pending",
+  "抓取中": "Fetching",
+  "完成": "Done",
+  "错误": "Errors",
+  "本轮已抓取": "Fetched this run",
+  "本轮已索引": "Indexed this run",
+  "新发现链接": "New links",
+  "最近 120 条抓取记录": "Last 120 crawl records",
+  "时间": "Time",
+  "类型": "Type",
+  "规则": "Rule",
+  "状态": "Status",
+  "长度": "Length",
+  "抓取已启动": "Crawl started",
+  "抓取已停止": "Crawl stopped",
+  "请填写 URL": "Please enter a URL",
+  "请输入 URL": "Enter a URL",
+  "集群节点": "Cluster nodes",
+  "节点只提供算力与存储、不带界面；在此创建后把加入命令拷到目标机器执行": "Nodes provide compute and storage only. Create one here, then run the join command on the target machine.",
+  "副本数": "Replicas",
+  "签名校验已开启": "Auth enabled",
+  "签名校验已关闭": "Auth disabled",
+  "添加节点": "Add node",
+  "在线": "Online",
+  "待加入": "Pending",
+  "离线": "Offline",
+  "并发线程": "Threads",
+  "来源 IP": "Source IP",
+  "独立配置": "Custom config",
+  "重置密钥": "Reset key",
+  "删除": "Delete",
+  "分片": "Shards",
+  "节点 ID": "Node ID",
+  "对外地址": "Advertise address",
+  "如：华东-1": "e.g. cn-east-1",
+  "留空自动生成，如 node-2": "Auto-generated if empty, e.g. node-2",
+  "创建并生成命令": "Create and generate command",
+  "命令含一次性令牌，24 小时内有效；节点首次启动后自动领取密钥并写入 data/node_identity.json。": "The command contains a one-time token valid for 24 hours. The node claims its key on first start and stores it in data/node_identity.json.",
+  "节点创建后处于「待加入」状态，请在目标机器执行下方命令完成密钥领取。": "The node stays pending until you run the command below on the target machine.",
+  "命令已复制": "Command copied",
+  "复制": "Copy",
+  "取消": "Cancel",
+  "创建": "Create",
+  "按节点权重分配域名分片：权重越高承载越多，单个域名可拆到多个节点": "Assign domain shards by node weight. Higher weight carries more, and a large domain can be split across nodes.",
+  "按权重均衡": "Rebalance by weight",
+  "分片策略（文档量前 200 的域名）": "Shard policy (top 200 domains by docs)",
+  "主副本": "Primary",
+  "副本": "Replica",
+  "调整": "Adjust",
+  "自动分片": "Auto-shard",
+  "当前分片": "Current shards",
+  "分片数设为": "Set shards to",
+  "自动分片：调整": "Auto-shard: adjusted",
+  "个域名": "domains",
+  "个分片": "shards",
+  "暂无分配记录（抓取时自动生成）": "No assignments yet (created during crawl)",
+  "改派": "Move",
+  "的主副本改到哪个节点？": "primary to which node?",
+  "可选：": "Options: ",
+  "清洗规则库": "Cleaning rules",
+  "按域名 → 页面指纹 → 通用规则匹配，命中后决定正文容器与需要剔除的区块": "Match by domain → page fingerprint → generic rules; the first hit decides the content container and blocks to remove",
+  "搜索规则名或域名": "Search rule name or domain",
+  "没有匹配的规则": "No matching rules",
+  "正文选择器": "Content selector",
+  "优先级": "Priority",
+  "指纹": "Fingerprint",
+  "直接调用检索链路，观察分词、召回与打分": "Call the retrieval pipeline directly and inspect tokens, recall and scoring",
+  "输入关键词，例如：搜索引擎 原理": "Enter keywords, e.g. search engine basics",
+  "搜索": "Search",
+  "结果上限": "Max results",
+  "最近 80 次 API 检索": "Last 80 API queries",
+  "请求头": "Headers",
+  "调用示例": "API example",
+  "接口地址": "Endpoint",
+  "检索权重、抓取策略与资源上限": "Ranking weights, crawl policy and resource limits",
+  "保存配置": "Save settings",
+  "检索与排序": "Retrieval & ranking",
+  "关键词权重": "Keyword weight",
+  "向量权重": "Vector weight",
+  "站点权重": "Site weight",
+  "站点权重系数": "Site weight",
+  "动态权重系数": "Dynamic weight",
+  "时效系数": "Freshness",
+  "作弊惩罚": "Spam penalty",
+  "启用混合检索（关键词 + 向量）": "Enable hybrid search (keyword + vector)",
+  "抓取与资源": "Crawling & resources",
+  "抓取模式": "Crawl mode",
+  "最大深度": "Max depth",
+  "并发数": "Concurrency",
+  "单轮上限": "Max pages per run",
+  "代理组名称": "Proxy group",
+  "单节点最大文档数": "Max docs per node",
+  "Redis 最大文档数": "Max Redis docs",
+  "遵循 robots.txt": "Respect robots.txt",
+  "全局默认，节点可覆盖": "Global defaults, overridable per node",
+  "Header 名称": "Header name",
+  "已保存": "Saved",
+  "已保存并立即生效": "Saved and applied",
+  "权重需大于 0": "Weight must be greater than 0",
+  "请求头不是合法 JSON": "Invalid header JSON",
+  "调用检索 API 的凭证与配额": "Credentials and quotas for the search API",
+  "创建 API 密钥": "Create API key",
+  "创建密钥": "Create key",
+  "QPS 限制": "QPS limit",
+  "每日配额": "Daily quota",
+  "密钥": "Key",
+  "已启用": "Enabled",
+  "未启用": "Disabled",
+  "启用": "Enable",
+  "停用": "Disable",
+  "禁用": "Disabled",
+  "日配额": "Daily quota",
+  "密钥仅在创建时完整显示一次，请妥善保存。": "The key is shown only once. Store it safely.",
+  "还没有密钥，创建后即可调用检索 API": "No keys yet. Create one to call the search API.",
+  "确认删除密钥「": "Delete key \"",
+  "确认删除节点「": "Delete node \"",
+  "重置「": "Reset \"",
+  "」的密钥？该节点需用新命令重新加入。": "\"? The node must rejoin with a new command.",
+  "」？其负责的域名会重新分配。": "\"? Its domains will be reassigned.",
+  "已复制": "Copied",
+  "已删除": "Deleted",
+  "已更新": "Updated",
+  "已改派": "Moved",
+  "已迁移": "Migrated",
+  "已加入": "Added",
+  "已完成": "Completed",
+  "已配置": "Configured",
+  "未配置": "Not set",
+  "未命名": "Untitled",
+  "无标题": "Untitled",
+  "(无标题)": "(untitled)",
+  "节点独立配置 ·": "Node config ·",
+  "并发线程、同域间隔、单次上限保存后立即生效；模式 / 代理组 / 请求头在该节点下一轮轮询（约 20 秒）后生效。": "Threads, per-domain interval and page limit apply immediately; mode, proxy group and headers apply on the node's next poll (about 20s).",
+  "抓取并发（线程数）": "Crawl concurrency (threads)",
+  "同域请求间隔（毫秒）": "Per-domain interval (ms)",
+  "单次抓取上限": "Max pages per run",
+  "最大 DB 文档数": "Max DB docs",
+  "最大 Redis 文档数": "Max Redis docs",
+  "代理 IP 组": "Proxy group",
+  "自定义请求头（JSON，留空继承全局）": "Custom headers (JSON, empty = inherit)",
+  "留空继承全局": "Empty = inherit global",
+  "留空则不使用代理": "Empty = no proxy",
+  "本地推理与 OpenAI 兼容接口；本地模型按节点独立配置，未单独配置的节点继承全局（共用）配置": "Local inference and OpenAI-compatible APIs. Local models are configured per node; nodes without an override inherit the shared global config.",
+  "正在补齐…": "Backfilling…",
+  "补齐历史向量": "Backfill vectors",
+  "当前节点状态": "Node status",
+  "当前模型 ·": "Model ·",
+  "维": "dim",
+  "已向量化 /": "Embedded /",
+  "向量覆盖率": "Vector coverage",
+  "内置模型": "Built-in models",
+  "模型文件按需从 Hugging Face 官方 / hf-mirror 下载；本地模型只在节点独立配置中启用": "Model files are downloaded on demand from Hugging Face or hf-mirror. Local models are enabled per node.",
+  "已下载": "Downloaded",
+  "未下载": "Not downloaded",
+  "开源地址 ↗": "Model page ↗",
+  "下载到本节点": "Download to this node",
+  "下载中…": "Downloading…",
+  "已就绪": "Ready",
+  "正在准备模型": "Preparing model",
+  "节点向量状态": "Node vector status",
+  "每个节点独立上报，点「节点 → 独立配置」可单独设置": "Reported by each node. Use Nodes → Custom config to change it.",
+  "说明": "Notes",
+  "节点离线": "Node offline",
+  "向量测试": "Vector test",
+  "用当前模型实测维度、耗时与相似度": "Measure dimensions, latency and similarity with the active model",
+  "文本 A（按查询方式编码）": "Text A (encoded as a query)",
+  "文本 B（可选，计算余弦相似度）": "Text B (optional, cosine similarity)",
+  "例如：人工智能大模型": "e.g. artificial intelligence models",
+  "例如：AI 大语言模型": "e.g. AI large language models",
+  "缓存命中": "Cache hits",
+  "未命中": "misses",
+  "开始测试": "Run test",
+  "计算中…": "Computing…",
+  "选择一段文本，看看它被编码成什么": "Enter some text to see how it is encoded",
+  "历史向量补齐": "Vector backfill",
+  "进行中": "Running",
+  "已结束": "Finished",
+  "向量模型（全局 / 共用）": "Vector model (global / shared)",
+  "默认继承给所有节点；本地模型请在「节点 → 独立配置」里单独设置": "Inherited by all nodes. Configure local models under Nodes → Custom config.",
+  "启用向量检索（关键词 + 向量混合）": "Enable vector retrieval (hybrid keyword + vector)",
+  "接口地址（OpenAI 兼容 /v1）": "Endpoint (OpenAI-compatible /v1)",
+  "模型名": "Model name",
+  "维度": "Dimensions",
+  "超时（秒）": "Timeout (s)",
+  "批大小": "Batch size",
+  "已配置，留空不修改": "Configured; leave empty to keep",
+  "共用配置推荐 OpenAI 兼容服务（多节点可复用）；本地部署模型必须到各节点的「独立配置」里选择，模型文件与线程数按节点生效。": "Shared config is best for OpenAI-compatible services. For local models, choose one under each node's Custom config; files and threads are per node.",
+  "当前生效：": "Active: ",
+  "继承全局": "Inherit global",
+  "本节点独立": "This node only",
+  "共用主配置：": "Shared config: ",
+  "本地": "Local",
+  "OpenAI 兼容": "OpenAI-compatible",
+  "本地部署请切到「本节点独立」，模型文件与线程数按节点单独设置。": "Switch to This node only for local deployment; files and threads are per node.",
+  "部署方式": "Deployment",
+  "本地部署（本机 CPU 推理）": "Local (on-device CPU)",
+  "推理线程": "Threads",
+  "自动": "Auto",
+  "缺失时自动下载模型": "Download model if missing",
+  "自动判断网络：优先官方，失败走 hf-mirror": "Auto network detection: official first, hf-mirror as fallback",
+  "接口地址（OpenAI 兼容）": "Endpoint (OpenAI-compatible)",
+  "API 密钥（留空沿用已保存）": "API key (empty = keep saved)",
+  "下载已在后台开始": "Download started in the background",
+  "已开始补齐历史向量": "Vector backfill started",
+  "请填写文本 A": "Please enter text A",
+  "角色": "Role",
+  "运行": "Uptime",
+  "OpenAI 兼容接口": "OpenAI-compatible API"
+};
+Object.assign(EN, {
+  "· 节点": "· Node",
+  "来源 IP": "IP",
+  "节点尚未上报": "No report",
+  "· 本节点": "· this node",
+  "模型": "Model",
+  "线程": "Threads",
+  "节点尚未上报": "No report yet",
+  "本地推理已就绪": "Local inference ready",
+  "正在准备本地模型": "Preparing local model",
+  "正在加载模型": "Loading model",
+  "正在下载模型": "Downloading model",
+  "向量模型未启用": "Vector model disabled",
+  "模型已下载": "Model downloaded",
+  "查询": "Query",
+  "前缀": "Prefix",
+  "基本索引表：全网/定向抓取的起点": "Base index: starting points for full or targeted crawls",
+  "按日统计的检索热词": "Hot search terms by day",
+  "robots.txt 禁止抓取": "Blocked by robots.txt",
+  "全网爬取（启用域名自发现）": "Full web (domain discovery on)",
+  "定向爬取（仅种子站点）": "Targeted (seed sites only)",
+  "共用配置推荐 OpenAI 兼容服务（多节点可复用）；本地部署模型必须到各节点的「独立配置」里选择，模型文件与线程数按节点生效。 当前生效：": "Shared config is best for OpenAI-compatible services. For local models, choose one under each node's Custom config; files and threads are per node. Active: ",
+  "副本数": "Replicas"
+});
+  const RULES = [
+    [/^共\s*([\d,\.]+)\s*条$/, '$1 total'],
+    [/^共\s*([\d,\.]+)\s*页$/, '$1 pages'],
+    [/^第\s*([\d,\.]+)\s*页$/, 'page $1'],
+    [/^([\d,\.]+)\s*条$/, '$1 items'],
+    [/^([\d,\.]+)\s*个域名$/, '$1 domains'],
+    [/^([\d,\.]+)\s*个分片$/, '$1 shards'],
+    [/^([\d,\.]+)\s*个节点$/, '$1 nodes'],
+    [/^(\d+)\/(\d+) 节点在线$/, '$1/$2 nodes online'],
+    [/^运行 (.+)$/, 'Uptime $1'],
+    [/^当前模型 · (\d+) 维$/, 'Model · $1 dim'],
+    [/^已向量化 \/ ([\d,]+) 篇$/, 'Embedded / $1 docs'],
+    [/^缓存命中 ([\d,]+) \/ 未命中 ([\d,]+)$/, 'Cache hits $1 / misses $2'],
+    [/^已完成 ([\d,]+) \/ ([\d,]+)$/, '$1 / $2 done'],
+    [/^第 (\d+) \/ (\d+) 页 · 共 ([\d,]+) 条$/, 'Page $1 / $2 of $3'],
+    [/^第 (\d+) \/ (\d+) 页$/, 'Page $1 / $2'],
+    [/^([\d,]+) 条结果 · 第 (\d+)\/(\d+) 页 · (\d+)ms · (.+)$/, '$1 results · page $2/$3 · $4ms · $5'],
+    [/^([\d,]+) 文档$/, '$1 docs'],
+    [/^([\d,]+) 个域名$/, '$1 domains'],
+    [/^([\d,]+) 个分片$/, '$1 shards'],
+    [/^共 ([\d,]+) 条$/, '$1 total'],
+    [/^第 (\d+) 页$/, 'Page $1'],
+    [/^已迁移 (\d+) 个分片$/, 'Migrated $1 shards'],
+    [/^自动分片：调整 (\d+) 个域名$/, 'Auto-shard: adjusted $1 domains'],
+    [/^继承全局（(.+)）$/, 'Inherit global ($1)'],
+    [/^副本数 (\d+)$/, 'Replicas: $1'],
+    [/^本节点（(.+)）$/, 'This node ($1)'],
+    [/^([\d,]+) 个站点$/, '$1 sites'],
+    [/^·\s*本节点$/, '· this node'],
+    [/^1 域名$/, '1 domain'],
+    [/^([\d,]+) 域名$/, '$1 domains'],
+    [/^([\d,]+) 指纹$/, '$1 fingerprints'],
+    [/^(.+) · (\d+) 域名$/, '$1 · $2 domains'],
+    [/^(.+) ·\s*(\d+) 指纹$/, '$1 · $2 fingerprints']
+  ];
+  let lang = 'zh';
+  const textState = new WeakMap();
+  const attrState = new WeakMap();
+  const ATTRS = ['placeholder','title','aria-label'];
+
+  function translate(src){
+    const core = src.trim();
+    if(!core || !/[\u3400-\u9fff]/.test(core)) return src;
+    const lead = src.slice(0, src.length - src.trimStart().length);
+    const tail = src.slice(src.trimEnd().length);
+    let out = Object.prototype.hasOwnProperty.call(EN, core) ? EN[core] : undefined;
+    if(out === undefined){
+      for(const [re, rep] of RULES){
+        if(re.test(core)){ out = core.replace(re, rep); break; }
+      }
+    }
+    if(out === undefined) return src;
+    return lead + out + tail;
+  }
+
+  function textNode(node){
+    let st = textState.get(node);
+    const cur = node.nodeValue || '';
+    if(!st || cur !== st.out){
+      st = { zh: cur, out: cur };
+      textState.set(node, st);
+    }
+    const target = lang === 'en' ? translate(st.zh) : st.zh;
+    if(cur !== target) node.nodeValue = target;
+    st.out = target;
+  }
+
+  function attrs(el){
+    let st = attrState.get(el);
+    if(!st){ st = {}; attrState.set(el, st); }
+    for(const a of ATTRS){
+      const cur = el.getAttribute(a);
+      if(cur === null) continue;
+      let s = st[a];
+      if(!s || cur !== s.out){ s = { zh: cur, out: cur }; st[a] = s; }
+      const target = lang === 'en' ? translate(s.zh) : s.zh;
+      if(cur !== target) el.setAttribute(a, target);
+      s.out = target;
+    }
+  }
+
+  function walk(node){
+    if(!node) return;
+    if(node.nodeType === 3){ textNode(node); return; }
+    if(node.nodeType !== 1) return;
+    const tag = node.tagName;
+    if(tag === 'SCRIPT' || tag === 'STYLE') return;
+    if(tag === 'TEXTAREA'){
+      attrs(node);
+      return;
+    }
+    if(tag === 'CODE' || tag === 'PRE') return;
+    if(node.classList && (node.classList.contains('mono') || node.classList.contains('emb-vec'))) return;
+    attrs(node);
+    for(let c = node.firstChild; c; c = c.nextSibling) walk(c);
+  }
+
+  let scheduled = false;
+  function schedule(){
+    if(scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(function(){ scheduled = false; const root = document.getElementById('app'); if(root) walk(root); });
+  }
+
+  function set(l){
+    lang = l === 'en' ? 'en' : 'zh';
+    document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+    const root = document.getElementById('app');
+    if(root) walk(root);
+  }
+
+  function t(s){ return lang === 'en' ? translate(s) : s; }
+  function current(){ return lang; }
+
+  function start(){
+    const root = document.getElementById('app');
+    if(!root) return;
+    walk(root);
+    new MutationObserver(schedule).observe(root, {subtree:true, childList:true, characterData:true});
+  }
+
+  return { set, t, current, start, walk, translate };
+})();
 
 createApp({
   setup(){
@@ -969,7 +1707,9 @@ createApp({
     const nodeCfgDefaults = ref({});
     const nodeCfgForm = reactive({node_id:'', concurrency:null, per_domain_interval_ms:null,
       max_pages_per_run:null, max_db_docs:null, max_redis_docs:null, weight:null,
-      mode:'', proxy_group:'', headersText:''});
+      mode:'', proxy_group:'', headersText:'',
+      embMode:'inherit', embProvider:'local', embModel:'awaembdding-v1-flash', embThreads:null,
+      embBaseUrl:'', embApiKey:'', embDim:null, embAutoDownload:true});
     const rules = ref([]);
     const ruleQuery = ref('');
     const assignments = ref([]);
@@ -991,6 +1731,27 @@ createApp({
     const createdKey = ref('');
     const newKey = reactive({name:'', qps_limit:10, daily_quota:10000, result_max:50});
     const newSeed = reactive({url:'', name:'', category:'', weight:1, depth:2, enqueue:true});
+    const lang = ref(localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en'));
+    function setLang(l){
+      lang.value = (l === 'en') ? 'en' : 'zh';
+      localStorage.setItem('qz_lang', lang.value);
+      document.title = lang.value === 'en' ? 'Queryza · Search Console' : 'Queryza · 搜索控制台';
+      I18N.set(lang.value);
+    }
+    document.title = lang.value === 'en' ? 'Queryza · Search Console' : 'Queryza · 搜索控制台';
+    const embeddingData = ref({status:{}, models:[], nodes:[], global:{}, docs_total:0, docs_embedded:0, backfill:{}});
+    const embLoading = ref(false);
+    const embTesting = ref(false);
+    const embBusyBackfill = ref(false);
+    const embTest = ref(null);
+    const embText1 = ref((localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en')) === 'en'
+      ? 'artificial intelligence model' : '人工智能大模型');
+    const embText2 = ref((localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en')) === 'en'
+      ? 'AI large language model' : 'AI 大语言模型');
+    const embBusy = reactive({});
+    const nodeCfgModels = ref([]);
+    const nodeCfgStatus = ref({});
+    const nodeCfgEmbGlobal = ref({});
 
     const crumb = computed(()=> crumbMap[page.value] || '');
     const queuePct = computed(()=>{
@@ -1054,7 +1815,9 @@ createApp({
         else if(k==='assign') await loadAssign();
         else if(k==='rules') await loadRules();
         else if(k==='queryLogs') await loadQLogs();
-        else if(k==='config') config.value = await api('/admin/config');
+        else if(k==='embedding') await loadEmbedding();
+        else if(k==='config') { config.value = await api('/admin/config'); if(!config.value.embedding) config.value.embedding={};
+          if(config.value.embedding.api_key===undefined) config.value.embedding.api_key=''; }
         else if(k==='keys') keys.value = (await api('/admin/keys')).keys || [];
       }catch(e){ toast(e.message,'err'); }
     }
@@ -1080,6 +1843,70 @@ createApp({
         nodeMeta.value = {replica_factor:d.replica_factor, require_auth:d.require_auth,
           self_id:d.self_id, join_bases:d.join_bases||[], primary_counts:d.primary_counts||{}};
       }catch(e){ toast(e.message,'err'); }
+    }
+    function isEN(){ return lang.value === 'en'; }
+    function L(zh, en){ return isEN() ? en : zh; }
+    function embStateText(st){
+      const m = {ready:['已就绪','Ready'],downloading:['下载中','Downloading'],loading:['加载中','Loading'],
+        error:['错误','Error'],disabled:['未启用','Disabled'],idle:['待配置','Idle'],unknown:['未上报','No report']};
+      const v = m[st] || ['未知','Unknown'];
+      return isEN()?v[1]:v[0];
+    }
+    function embStateClass(st){
+      if(st==='ready') return 'ok';
+      if(st==='error') return 'err';
+      if(st==='downloading'||st==='loading') return 'warn';
+      return 'gray';
+    }
+    function nodeEmb(n){
+      try{
+        const c = typeof n.config==='string' ? JSON.parse(n.config||'{}') : (n.config||{});
+        return c.embedding_status || {};
+      }catch(e){ return {}; }
+    }
+    const embCoverage = computed(()=>{
+      const t = embeddingData.value.docs_total||0, e = embeddingData.value.docs_embedded||0;
+      return t ? Math.round(e/t*100) : 0;
+    });
+    const embBackfillPct = computed(()=>{
+      const b = embeddingData.value.backfill||{};
+      return b.total ? Math.min(100, Math.round((b.done||0)/b.total*100)) : 0;
+    });
+    async function loadEmbedding(silent){
+      if(!silent) embLoading.value = true;
+      try{
+        const d = await api('/admin/embedding');
+        embeddingData.value = d;
+        (d.models||[]).forEach(m=>{ if(m.downloaded) delete embBusy[m.spec.id]; });
+      }catch(e){ if(!silent) toast(e.message,'err'); }
+      finally{ if(!silent) embLoading.value = false; }
+    }
+    async function downloadModel(id){
+      embBusy[id] = true;
+      try{
+        const r = await api('/admin/embedding/download',{method:'POST',body:JSON.stringify({model:id})});
+        toast(r.note || '下载已在后台开始');
+        setTimeout(()=>loadEmbedding(true), 1200);
+      }catch(e){ toast(e.message,'err'); delete embBusy[id]; }
+    }
+    async function runEmbTest(){
+      if(!embText1.value.trim()){ toast('请填写文本 A','err'); return; }
+      embTesting.value = true;
+      try{
+        const r = await api('/admin/embedding/test',{method:'POST',
+          body:JSON.stringify({text:embText1.value, text2:embText2.value})});
+        embTest.value = r;
+      }catch(e){ toast(e.message,'err'); }
+      finally{ embTesting.value = false; }
+    }
+    async function backfillEmb(){
+      embBusyBackfill.value = true;
+      try{
+        const r = await api('/admin/embedding/backfill',{method:'POST',body:JSON.stringify({limit:2000})});
+        toast(r.note || '已开始补齐历史向量');
+        setTimeout(()=>loadEmbedding(true), 800);
+      }catch(e){ toast(e.message,'err'); }
+      finally{ embBusyBackfill.value = false; }
     }
     async function loadRules(){ try{ rules.value = (await api('/admin/rules')).rules || []; }catch(e){ toast(e.message,'err'); } }
     const filteredRules = computed(()=>{
@@ -1128,6 +1955,29 @@ createApp({
         nodeCfgForm.mode = o.mode || '';
         nodeCfgForm.proxy_group = o.proxy_group || '';
         nodeCfgForm.headersText = o.headers && Object.keys(o.headers).length ? JSON.stringify(o.headers, null, 2) : '';
+        nodeCfgModels.value = d.models || embeddingData.value.models || [];
+        nodeCfgStatus.value = d.embedding_status || {};
+        nodeCfgEmbGlobal.value = d.embedding_global || {};
+        const eo = o.embedding;
+        if(eo){
+          nodeCfgForm.embMode = 'custom';
+          nodeCfgForm.embProvider = eo.provider || d.embedding_global.provider || 'local';
+          nodeCfgForm.embModel = eo.model || (nodeCfgModels.value[0] && nodeCfgModels.value[0].spec.id) || '';
+          nodeCfgForm.embThreads = eo.threads ?? null;
+          nodeCfgForm.embAutoDownload = eo.auto_download !== false;
+          nodeCfgForm.embBaseUrl = eo.base_url || '';
+          nodeCfgForm.embDim = eo.dim ?? null;
+          nodeCfgForm.embApiKey = '';
+        }else{
+          nodeCfgForm.embMode = 'inherit';
+          nodeCfgForm.embProvider = 'local';
+          nodeCfgForm.embModel = (nodeCfgModels.value[0] && nodeCfgModels.value[0].spec.id) || 'awaembdding-v1-flash';
+          nodeCfgForm.embThreads = null;
+          nodeCfgForm.embAutoDownload = true;
+          nodeCfgForm.embBaseUrl = d.embedding_global.base_url || '';
+          nodeCfgForm.embDim = null;
+          nodeCfgForm.embApiKey = '';
+        }
         showNodeCfg.value = true;
       }catch(e){ toast(e.message,'err'); }
     }
@@ -1138,6 +1988,19 @@ createApp({
         const v = nodeCfgForm[k];
         if(v===null || v===undefined || v==='' || isNaN(v)) continue;
         body[k] = Number(v);
+      }
+      if(nodeCfgForm.embMode==='custom'){
+        const e = {enabled:true, provider:nodeCfgForm.embProvider, auto_download:!!nodeCfgForm.embAutoDownload};
+        if(nodeCfgForm.embModel) e.model = nodeCfgForm.embModel;
+        if(nodeCfgForm.embThreads) e.threads = Number(nodeCfgForm.embThreads);
+        if(nodeCfgForm.embProvider==='openai'){
+          if(nodeCfgForm.embBaseUrl) e.base_url = nodeCfgForm.embBaseUrl;
+          if(nodeCfgForm.embDim) e.dim = Number(nodeCfgForm.embDim);
+          if(nodeCfgForm.embApiKey) e.api_key = nodeCfgForm.embApiKey;
+        }
+        body.embedding = e;
+      }else{
+        body.embedding = null;
       }
       if(nodeCfgForm.mode) body.mode = nodeCfgForm.mode;
       if(nodeCfgForm.proxy_group) body.proxy_group = nodeCfgForm.proxy_group;
@@ -1262,9 +2125,11 @@ createApp({
     }
     async function saveConfig(){
       try{
+        const emb = Object.assign({}, config.value.embedding);
+        if(!emb.api_key) delete emb.api_key;
         const payload = { search: config.value.search, limits: config.value.limits,
           crawler_mode: config.value.crawler.mode, proxy_group: config.value.crawler.proxy_group,
-          default_headers: config.value.crawler.default_headers };
+          default_headers: config.value.crawler.default_headers, embedding: emb };
         const r = await api('/admin/config',{method:'PUT',body:JSON.stringify(payload)});
         toast(r.note || '已保存');
       }catch(e){ toast(e.message,'err'); }
@@ -1294,6 +2159,9 @@ createApp({
     function copyKey(){ navigator.clipboard && navigator.clipboard.writeText(createdKey.value); toast('已复制'); }
 
     onMounted(async ()=>{
+      I18N.set(lang.value);
+      I18N.start();
+      setInterval(()=>{ if(token.value && page.value==='embedding') loadEmbedding(true); }, 4000);
       if(token.value){
         try{ await refreshAll(); }catch(e){ }
         setInterval(()=>{ if(page.value==='overview') refreshAll(); }, 6000);
@@ -1308,7 +2176,10 @@ createApp({
       toasts, showKeyModal, createdKey, newKey, newSeed,
       nodeMeta, showNodeModal, joinCmd, nodeForm, rules, ruleQuery, filteredRules,
       showNodeCfg, nodeCfgDefaults, nodeCfgForm, nodeCfg, openNodeCfg, saveNodeCfg,
-      ICONS, menu, crumb, queuePct,
+      ICONS, menu, crumb, queuePct, lang, setLang, isEN,
+      embeddingData, embLoading, embTesting, embBusy, embBusyBackfill, embTest, embText1, embText2,
+      embCoverage, embBackfillPct, loadEmbedding, downloadModel, runEmbTest, backfillEmb,
+      embStateText, embStateClass, nodeEmb, nodeCfgModels, nodeCfgStatus, nodeCfgEmbGlobal,
       doLogin, logout, go, refreshAll, loadDocs, loadLogs, loadNodes, loadAssign, loadQLogs,
       startCrawl, stopCrawl, doEnqueue, createSeed, doSearch, saveConfig, addHeader,
       loadRules, openNodeModal, closeNodeModal, createNode, resetNode, delNode, setNodeWeight, copyCmd,

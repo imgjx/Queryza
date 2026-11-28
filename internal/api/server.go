@@ -293,7 +293,13 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true})
+	// 节点独立配置与全局向量配置以主节点为准，随心跳下发
+	ov := s.nodeOverrides()[id]
+	global := s.cfg.GlobalEmbedding()
+	writeJSON(w, 200, map[string]interface{}{
+		"ok": true, "override": ov, "embedding_global": global,
+		"heartbeat_sec": s.cfg.Cluster.HeartbeatSec,
+	})
 }
 
 func (s *Server) handleInternalSearch(w http.ResponseWriter, r *http.Request) {

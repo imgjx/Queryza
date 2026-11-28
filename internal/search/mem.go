@@ -64,7 +64,7 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 	// 向量召回（可选）
 	vec := map[int64]float64{}
 	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
-		if qv, err := s.embedder.Embed(ctx, query); err == nil && len(qv) > 0 {
+		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
 			vec = s.vectorScores(ctx, qv, 5000)
 		}

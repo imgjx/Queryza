@@ -38,14 +38,14 @@ type InternalDocsReq struct {
 }
 
 type InternalDocsResp struct {
-	OK         bool                 `json:"ok"`
-	Err        string               `json:"err"`
-	Docs       []store.DocRow       `json:"docs"`
-	Total      int64                `json:"total"`
-	Page       int                  `json:"page"`
-	Size       int                  `json:"size"`
-	Stats      *store.DocStats      `json:"stats"`
-	TopDomains []store.DomainCount  `json:"top_domains"`
+	OK         bool                `json:"ok"`
+	Err        string              `json:"err"`
+	Docs       []store.DocRow      `json:"docs"`
+	Total      int64               `json:"total"`
+	Page       int                 `json:"page"`
+	Size       int                 `json:"size"`
+	Stats      *store.DocStats     `json:"stats"`
+	TopDomains []store.DomainCount `json:"top_domains"`
 }
 
 type InternalSearchResp struct {
@@ -93,9 +93,9 @@ type Master struct {
 	asgCache map[string]*asgEntry
 
 	// 域名分片数缓存
-	shardMu sync.RWMutex
-	shards  map[string]int
-	shardAt time.Time
+	shardMu  sync.RWMutex
+	shards   map[string]int
+	shardAt  time.Time
 	assignMu sync.Mutex
 
 	domMu   sync.Mutex
@@ -1205,9 +1205,9 @@ func (a *Agent) SyncOwned(ctx context.Context) error {
 			return fmt.Errorf("拉取归属失败: HTTP %d %s", resp.StatusCode, firstLine(string(b), 120))
 		}
 		var out struct {
-			OK     bool                 `json:"ok"`
-			Routes []OwnedRoute         `json:"routes"`
-			Shards map[string]int       `json:"shards"`
+			OK     bool           `json:"ok"`
+			Routes []OwnedRoute   `json:"routes"`
+			Shards map[string]int `json:"shards"`
 		}
 		if json.Unmarshal(b, &out) != nil || !out.OK {
 			return fmt.Errorf("归属响应异常: %s", firstLine(string(b), 120))
@@ -1228,10 +1228,20 @@ func (a *Agent) Register(ctx context.Context, docCount int64, cfgStr string) err
 	})
 }
 
-func (a *Agent) Heartbeat(ctx context.Context, docCount int64, cfgStr string) error {
-	return a.post(ctx, "/internal/heartbeat", RegisterReq{
+func (a *Agent) Heartbeat(ctx context.Context, docCount int64, cfgStr string) (HeartbeatResp, error) {
+	var out HeartbeatResp
+	err := a.postWithResp(ctx, "/internal/heartbeat", RegisterReq{
 		NodeID: a.nodeID, DocCount: docCount, Config: cfgStr, Version: a.cfg.Cluster.Version,
-	})
+	}, &out)
+	return out, err
+}
+
+// HeartbeatResp 由主节点下发：节点独立配置与全局向量配置都以主节点为准。
+type HeartbeatResp struct {
+	OK              bool                    `json:"ok"`
+	Override        *config.NodeOverride    `json:"override"`
+	EmbeddingGlobal *config.EmbeddingConfig `json:"embedding_global"`
+	HeartbeatSec    int                     `json:"heartbeat_sec"`
 }
 
 // ResetPreference 回到地址表首位，用于主入口恢复后切回去。
@@ -1242,6 +1252,10 @@ func (a *Agent) ResetPreference() {
 }
 
 func (a *Agent) post(ctx context.Context, path string, payload interface{}) error {
+	return a.postWithResp(ctx, path, payload, nil)
+}
+
+func (a *Agent) postWithResp(ctx context.Context, path string, payload interface{}, out interface{}) error {
 	a.mu.Lock()
 	n := len(a.masters)
 	start, secret, nodeID := a.cur, a.secret, a.nodeID
@@ -1257,7 +1271,7 @@ func (a *Agent) post(ctx context.Context, path string, payload interface{}) erro
 	var lastErr error
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
-		if err := a.postTo(ctx, a.masters[idx], path, body, secret, nodeID); err != nil {
+		if err := a.postTo(ctx, a.masters[idx], path, body, secret, nodeID, out); err != nil {
 			lastErr = err
 			continue
 		}
@@ -1274,7 +1288,7 @@ func (a *Agent) post(ctx context.Context, path string, payload interface{}) erro
 	return lastErr
 }
 
-func (a *Agent) postTo(ctx context.Context, base, path string, body []byte, secret, nodeID string) error {
+func (a *Agent) postTo(ctx context.Context, base, path string, body []byte, secret, nodeID string, out interface{}) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(base, path), bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -1286,9 +1300,14 @@ func (a *Agent) postTo(ctx context.Context, base, path string, body []byte, secr
 		return err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("%s 返回 %d: %s", base, resp.StatusCode, firstLine(string(b), 80))
+	}
+	if out != nil && len(b) > 0 {
+		if err := json.Unmarshal(b, out); err != nil {
+			return err
+		}
 	}
 	return nil
 }

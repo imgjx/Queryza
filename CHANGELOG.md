@@ -2,6 +2,55 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-11-28
+
+本轮加了两件事：**中英文界面**与**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容两种形态）。未发布，仅本地构建。
+
+### 多语言
+
+- 后台全量中英双语。语言切换在**侧栏左上角**（登录页在右上角），只有中文 / 英文。
+- **自动选择**：读 `navigator.languages`，命中 `zh` 用中文，其余一律英文；选择存 `localStorage`，之后不再自动改。
+- 运行时翻译引擎（gettext 风格，中文原文即 msgid）：遍历文本节点与 `placeholder` / `title` 等属性，
+  `MutationObserver` + `rAF` 合并调度，跳过 `SCRIPT` / `STYLE` / `TEXTAREA` / `CODE` / `PRE` / 向量预览等区域。
+- 动态文案（`3/5 节点在线`、`运行 2 天 3 小时`、`第 2/9 页`、`副本数 2`）走正则规则，不只靠词典。
+- `README.md` 改为英文（默认），新增 `README.zh-CN.md`；新增 `docs/vector-models.md` 与中文版；
+  截图统一用英文界面重新采集。
+
+### 向量模型
+
+- 新增 `internal/embedding`：
+  - **纯 Go 推理**，不依赖 Python / ONNX Runtime / libtorch。自研 pickle 解释器读 `model.pt` / `pytorch_model.bin`，
+    自研 safetensors 解析；两套分词器（byte-level BPE、WordPiece + `BertNormalizer`），支持 `added_tokens` 与 `TemplateProcessing`。
+  - **模型目录**固定三个、顺序不变：`awaembdding-v1-flash`（256 维，**轻量推荐**）→ `bge-small-zh-v1.5`（512 维，CLS）→
+    `m3e-small`（512 维，mean）。每个模型带开源地址、体积、维度、池化方式与中英文简介。
+  - **动态下载**：先探测 Hugging Face 官方，不通则自动切 `hf-mirror.com`，结果缓存 10 分钟；下载失败换源重试，
+    文件 `.part` 后原子改名；权重、tokenizer、config、pooling 配置一并下载。
+  - **OpenAI 兼容 Provider**：批量 `input`、按 `index` 回填，兼容 OpenAI / 硅基流动 / DashScope / vLLM / Ollama。
+  - **热切换**：代际号 + 原子替换，模型下载或加载期间旧 Provider 继续服务。
+- 精度与参考实现逐位对齐：awa 余弦 ≥0.9999（F16 权重差异），BGE / M3E 余弦 1.0000000、最大误差 0。
+- 索引侧：`embedQ` 队列 + 60ms 攒批 + 批量事务写回；`embedding IS NULL` 自动补齐（每 20s 一轮，可开关）；
+  后台可查看覆盖率与补齐进度。
+- BGE 系列查询指令只在 `EmbedQuery` 时添加，文档侧不加。
+
+### 节点级配置
+
+- 向量配置支持**共用**与**节点独立**：
+  - 节点不写 `embedding` 段即**继承全局**（共用），面向各节点都能访问的 OpenAI 兼容服务；
+  - 写了就逐字段覆盖。**只有节点独立配置才能切成本地部署**——模型与 CPU 都是单机资源。
+- 解析集中在 `config.EmbeddingFrom(base, override)`，两条路径产出同一结构体。
+- 子节点通过**心跳响应**拿到 `override` 与 `embedding_global`，不需要读主节点库；
+  主节点再以配置指纹轮询兜底。
+- 后台新增「向量模型」页：状态卡、内置模型卡片（下载 / 进度 / 已下载徽标 / 开源地址 / 红色轻量推荐 tips）、
+  节点向量状态表、向量测试（维度 / 耗时 / 前几维预览 / 模长 / 余弦）、补齐进度。
+- 节点配置弹窗加 `继承全局 / 本节点独立` 分段控件；系统配置页的向量段改为可编辑（空 `api_key` 不覆盖原值）。
+
+### 修复
+
+- `SearchConfig` / `LimitsConfig` 补 `json` tag，修后台数字输入框显示为空。
+- 修 `Manager.loadLocal` 持锁调用 `RLock` 导致的全站挂死。
+- 修 BERT 前向把 awa 的 Pre-LN 结构照搬过去导致的向量偏差（cos 0.67 → 1.0000000）。
+- 修模型卡片上「已下载」徽标与红色 tips 挤在一行重叠。
+
 ## [0.1.2] - 2026-11-27
 
 本轮把「能跑」推到「能用」：检索分页、文档库按节点分组、域名按权重均衡分配、大域名跨节点分片。

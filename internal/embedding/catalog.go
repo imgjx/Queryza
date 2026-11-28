@@ -1,0 +1,141 @@
+// Package embedding 提供文本向量化能力：本地推理（纯 Go，无外部运行时）
+// 与 OpenAI 兼容接口两种 Provider，并负责模型目录、下载与热切换。
+package embedding
+
+import (
+	"strings"
+	"time"
+)
+
+// ModelSpec 描述一个内置向量模型。
+// 列表顺序即后台展示顺序，第一个是默认推荐模型。
+type ModelSpec struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Repo        string   `json:"repo"`
+	URL         string   `json:"url"`
+	Tip         string   `json:"tip,omitempty"`
+	TipEN       string   `json:"tip_en,omitempty"`
+	Arch        string   `json:"arch"`    // awa | bert
+	Dim         int      `json:"dim"`     // 输出维度
+	Pooling     string   `json:"pooling"` // mean | cls
+	QueryPrefix string   `json:"query_prefix,omitempty"`
+	Files       []string `json:"files"`
+	SizeMB      int      `json:"size_mb"`
+	Languages   []string `json:"languages"`
+	Desc        string   `json:"desc"`
+	DescEN      string   `json:"desc_en"`
+	// Eps 层归一化 epsilon，0 表示按模型类型取默认值。
+	Eps float64 `json:"-"`
+}
+
+// Catalog 内置模型，顺序固定：awaembedding → bge → m3e。
+var Catalog = []ModelSpec{
+	{
+		ID: "awaembdding-v1-flash", Name: "awaembedding-v1-flash",
+		Repo: "imgjx/awaembdding-v1-flash", URL: "https://huggingface.co/imgjx/awaembdding-v1-flash",
+		Tip: "轻量推荐", TipEN: "Lightweight pick",
+		Arch: "awa", Dim: 256, Pooling: "mean",
+		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
+		SizeMB:    48,
+		Languages: []string{"zh", "multilingual"},
+		Desc:      "12M 参数的轻量中文向量模型，CPU 上最快，256 维，适合本地实时检索。",
+		DescEN:    "12M-parameter lightweight Chinese embedding model. Fastest on CPU, 256-dim, built for local real-time retrieval.",
+	},
+	{
+		ID: "bge-zh-small", Name: "bge-small-zh-v1.5",
+		Repo: "BAAI/bge-small-zh-v1.5", URL: "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+		Arch: "bert", Dim: 512, Pooling: "cls",
+		QueryPrefix: "为这个句子生成表示以用于检索相关文章：",
+		Files:       []string{"model.safetensors", "tokenizer.json", "config.json", "1_Pooling/config.json"},
+		SizeMB:      95,
+		Languages:   []string{"zh", "en"},
+		Desc:        "BGE 中文小模型，4 层 512 维，中文语义匹配稳定，检索时自动加查询指令。",
+		DescEN:      "BGE small Chinese model, 4 layers / 512-dim. Stable Chinese semantics; query instruction is added automatically.",
+	},
+	{
+		ID: "m3e", Name: "m3e-small",
+		Repo: "moka-ai/m3e-small", URL: "https://huggingface.co/moka-ai/m3e-small",
+		Arch: "bert", Dim: 512, Pooling: "mean",
+		Files:     []string{"pytorch_model.bin", "tokenizer.json", "config.json", "1_Pooling/config.json"},
+		SizeMB:    100,
+		Languages: []string{"zh"},
+		Desc:      "M3E 中文小模型，均值池化，对长句与口语化文本更稳。",
+		DescEN:    "M3E small Chinese model with mean pooling; steadier on long and colloquial text.",
+	},
+}
+
+// ResolveModel 按 ID / 别名（不区分大小写、忽略连字符）查内置模型。
+func ResolveModel(id string) *ModelSpec {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return &Catalog[0]
+	}
+	norm := func(s string) string {
+		s = strings.ToLower(s)
+		s = strings.ReplaceAll(s, "-", "")
+		s = strings.ReplaceAll(s, "_", "")
+		return s
+	}
+	// 常见别名
+	switch norm(id) {
+	case "awa", "awaembedding", "awaembeddingv1flash", "awaembddingv1flash", "flash":
+		return &Catalog[0]
+	case "bge", "bgezh", "bgesmall", "bgezhsmall", "bgesmallzhv15":
+		return &Catalog[1]
+	case "m3esmall", "m3e":
+		return &Catalog[2]
+	}
+	for i := range Catalog {
+		if norm(Catalog[i].ID) == norm(id) || norm(Catalog[i].Name) == norm(id) {
+			return &Catalog[i]
+		}
+	}
+	return nil
+}
+
+// LoadedModel 是当前 Provider 的只读快照。
+type LoadedModel struct {
+	Spec    *ModelSpec
+	Dir     string
+	Dim     int
+	Threads int
+}
+
+// Status 供后台与心跳展示，字段全部可 JSON 序列化。
+type Status struct {
+	State        string    `json:"state"` // disabled | idle | downloading | loading | ready | error
+	Provider     string    `json:"provider"`
+	Model        string    `json:"model"`
+	ModelName    string    `json:"model_name"`
+	Dim          int       `json:"dim"`
+	Pooling      string    `json:"pooling"`
+	Threads      int       `json:"threads"`
+	Endpoint     string    `json:"endpoint"`
+	Dir          string    `json:"dir"`
+	Progress     float64   `json:"progress"`
+	Downloaded   int64     `json:"downloaded"`
+	Total        int64     `json:"total"`
+	CurrentFile  string    `json:"current_file"`
+	SpeedBPS     int64     `json:"speed_bps"`
+	Message      string    `json:"message"`
+	Error        string    `json:"error"`
+	Ready        bool      `json:"ready"`
+	LoadedAt     string    `json:"loaded_at"`
+	CacheHit     int64     `json:"cache_hit"`
+	CacheMiss    int64     `json:"cache_miss"`
+	QueueDepth   int       `json:"queue_depth"`
+	EmbeddedDocs int64     `json:"embedded_docs"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+func (s Status) Clone() Status { return s }
+
+// FileProgress 下载进度回调。
+type FileProgress struct {
+	File       string
+	Downloaded int64
+	Total      int64
+	SpeedBPS   int64
+	Done       bool
+}

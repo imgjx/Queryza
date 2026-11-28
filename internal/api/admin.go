@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"queryza/internal/config"
 	"queryza/internal/crawler"
+	"queryza/internal/embedding"
 	"queryza/internal/store"
 )
 
@@ -70,6 +72,14 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aSearch(w, r)
 	case "query-logs":
 		s.aQueryLogs(w, r)
+	case "embedding":
+		s.aEmbedding(w, r)
+	case "embedding/download":
+		s.aEmbeddingDownload(w, r)
+	case "embedding/test":
+		s.aEmbeddingTest(w, r)
+	case "embedding/backfill":
+		s.aEmbeddingBackfill(w, r)
 	default:
 		writeErr(w, 404, "未知接口: "+sub)
 	}
@@ -261,8 +271,12 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 				"mode":                   s.cfg.Crawler.Mode,
 				"proxy_group":            s.cfg.Crawler.ProxyGroup,
 			},
-			"hot_fields": []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight"},
-			"self_id":    s.cfg.Cluster.NodeID,
+			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "embedding"},
+			"self_id":            s.cfg.Cluster.NodeID,
+			"models":             embedding.Catalog,
+			"embedding_global":   publicEmbedding(s.cfg.GlobalEmbedding()),
+			"embedding_override": ov[nodeID].Embedding,
+			"embedding_status":   s.embeddingStatusFor(nodeID),
 		})
 		return
 	}
@@ -307,6 +321,12 @@ func (s *Server) applyHotConfig(o config.NodeOverride) {
 	}
 	if o.Weight != nil && *o.Weight > 0 {
 		s.master.SetNodeWeight(s.cfg.Cluster.NodeID, *o.Weight)
+	}
+	// 向量配置热切换：切换 provider / 模型 / 线程都在后台完成
+	emb := s.cfg.EmbeddingFor(o)
+	s.cfg.Embedding = emb
+	if s.indexer != nil && s.indexer.Embedder() != nil {
+		s.indexer.Embedder().Reload(emb)
 	}
 }
 
@@ -538,13 +558,81 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
+	if rc.Embedding != nil {
+		old := s.cfg.GlobalEmbedding()
+		if rc.Embedding.APIKey == "" {
+			rc.Embedding.APIKey = old.APIKey
+		}
+		if rc.Embedding.Provider == "" {
+			rc.Embedding.Provider = "openai"
+		}
+		if rc.Embedding.ModelsDir == "" {
+			rc.Embedding.ModelsDir = old.ModelsDir
+		}
+		if rc.Embedding.ModelsDir == "" {
+			rc.Embedding.ModelsDir = "data/models"
+		}
+	}
 	b, _ := json.Marshal(rc)
 	if err := s.cfg.ApplyRuntimeJSON(string(b)); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	s.db.SetConfig("runtime_config", s.cfg.RuntimeJSON())
+	s.applyGlobalEmbedding()
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "note": "已保存；搜索权重等部分配置在重启后完全生效"})
+}
+
+// applyGlobalEmbedding 全局向量配置保存后：没有节点独立配置的节点立即热切换。
+func (s *Server) applyGlobalEmbedding() {
+	o := s.nodeOverrides()[s.cfg.Cluster.NodeID]
+	if o.Embedding != nil {
+		return
+	}
+	emb := s.cfg.GlobalEmbedding()
+	s.cfg.Embedding = emb
+	if s.indexer != nil && s.indexer.Embedder() != nil {
+		s.indexer.Embedder().Reload(emb)
+	}
+}
+
+func publicEmbedding(e config.EmbeddingConfig) map[string]interface{} {
+	return map[string]interface{}{
+		"enabled": e.Enabled, "provider": e.Provider, "base_url": e.BaseURL,
+		"model": e.Model, "dim": e.Dim, "threads": e.Threads,
+		"models_dir": e.ModelsDir, "endpoint": e.Endpoint,
+		"auto_download": e.AutoDownload, "auto_backfill": e.AutoBackfill,
+		"batch_size": e.BatchSize, "timeout_sec": e.Timeout,
+		"api_key_set": e.APIKey != "",
+	}
+}
+
+func (s *Server) embeddingStatusFor(nodeID string) embedding.Status {
+	if nodeID == "" || nodeID == s.cfg.Cluster.NodeID || s.indexer == nil {
+		if s.indexer == nil {
+			return embedding.Status{State: "disabled"}
+		}
+		return s.indexer.Embedder().Status()
+	}
+	for _, n := range s.master.ListNodes() {
+		if n.NodeID != nodeID || n.Config == "" {
+			continue
+		}
+		var snap map[string]interface{}
+		if json.Unmarshal([]byte(n.Config), &snap) != nil {
+			continue
+		}
+		raw, ok := snap["embedding_status"]
+		if !ok {
+			continue
+		}
+		b, _ := json.Marshal(raw)
+		var st embedding.Status
+		if json.Unmarshal(b, &st) == nil {
+			return st
+		}
+	}
+	return embedding.Status{State: "unknown", Message: "节点尚未上报"}
 }
 
 func (s *Server) configSnapshot() map[string]interface{} {
@@ -559,11 +647,7 @@ func (s *Server) configSnapshot() map[string]interface{} {
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
 		},
-		"embedding": map[string]interface{}{
-			"enabled": s.cfg.Embedding.Enabled, "base_url": s.cfg.Embedding.BaseURL,
-			"model": s.cfg.Embedding.Model, "dim": s.cfg.Embedding.Dim,
-			"api_key_set": s.cfg.Embedding.APIKey != "",
-		},
+		"embedding": publicEmbedding(s.cfg.GlobalEmbedding()),
 		"cluster": map[string]interface{}{
 			"role": s.cfg.Cluster.Role, "node_id": s.cfg.Cluster.NodeID, "node_name": s.cfg.Cluster.NodeName,
 			"weight": s.cfg.Cluster.Weight, "fanout_mode": s.cfg.Cluster.FanoutMode,
@@ -736,3 +820,155 @@ func hostOfURL(u string) string {
 }
 
 func hashOf(u string) string { return crawler.URLHash(u) }
+
+// ---------- 向量模型 ----------
+
+// aEmbedding 返回内置模型、当前节点状态、所有节点上报的状态与补齐进度。
+func (s *Server) aEmbedding(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	total, embedded := s.indexer.EmbeddingStats(ctx)
+	st := s.indexer.Embedder().Status()
+	st.EmbeddedDocs = embedded
+	s.indexer.Embedder().Manager().SetEmbeddedDocs(embedded)
+
+	hub := embedding.NewHub(s.cfg.Embedding.ModelsDir, s.cfg.Embedding.Endpoint)
+	models := make([]map[string]interface{}, 0, len(embedding.Catalog))
+	for i := range embedding.Catalog {
+		sp := &embedding.Catalog[i]
+		models = append(models, map[string]interface{}{
+			"spec": sp, "downloaded": hub.Local(sp), "dir": hub.ModelDir(sp),
+		})
+	}
+	nodes := make([]map[string]interface{}, 0, 8)
+	for _, n := range s.master.ListNodes() {
+		nodes = append(nodes, map[string]interface{}{
+			"node_id": n.NodeID, "name": n.Name, "status": n.Status, "role": n.Role,
+			"is_self":   n.NodeID == s.cfg.Cluster.NodeID,
+			"embedding": s.embeddingStatusFor(n.NodeID),
+		})
+	}
+	bfDone, bfTotal, bfRunning := s.indexer.BackfillProgress()
+	writeJSON(w, 200, map[string]interface{}{
+		"status": st, "models": models, "nodes": nodes,
+		"global":     publicEmbedding(s.cfg.GlobalEmbedding()),
+		"docs_total": total, "docs_embedded": embedded,
+		"backfill": map[string]interface{}{"done": bfDone, "total": bfTotal, "running": bfRunning},
+		"self_id":  s.cfg.Cluster.NodeID,
+	})
+}
+
+// aEmbeddingDownload 触发某个内置模型的下载（仅本节点；远程节点靠配置生效后自行下载）。
+func (s *Server) aEmbeddingDownload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Model  string `json:"model"`
+		NodeID string `json:"node_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model == "" {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if embedding.ResolveModel(body.Model) == nil {
+		writeErr(w, 400, "未知模型: "+body.Model)
+		return
+	}
+	if body.NodeID != "" && body.NodeID != s.cfg.Cluster.NodeID {
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "queued": true,
+			"note": "已提交到该节点；节点在下一轮配置轮询后自动下载"})
+		return
+	}
+	mgr := s.indexer.Embedder().Manager()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if _, err := mgr.EnsureModel(ctx, body.Model); err != nil {
+			return
+		}
+		cfg := mgr.Config()
+		if cfg.Provider == "local" && cfg.Enabled {
+			spec := embedding.ResolveModel(cfg.Model)
+			if spec != nil && spec.ID == embedding.ResolveModel(body.Model).ID {
+				mgr.Reload(cfg)
+			}
+		}
+	}()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "queued": true,
+		"note": "下载已在后台开始，可在本页查看进度"})
+}
+
+// aEmbeddingTest 用当前模型做一次向量化/相似度测试。
+func (s *Server) aEmbeddingTest(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Text  string `json:"text"`
+		Text2 string `json:"text2"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
+		writeErr(w, 400, "请填写测试文本")
+		return
+	}
+	if !s.indexer.Embedder().Enabled() {
+		writeErr(w, 400, "向量模型未就绪")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	vec, err := s.indexer.Embedder().EmbedQuery(ctx, body.Text)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	took := time.Since(start).Milliseconds()
+	var norm float64
+	preview := make([]float32, 0, 12)
+	for i, v := range vec {
+		norm += float64(v) * float64(v)
+		if i < 12 {
+			preview = append(preview, float32(math.Round(float64(v)*10000)/10000))
+		}
+	}
+	resp := map[string]interface{}{
+		"ok": true, "dim": len(vec), "took_ms": took, "preview": preview,
+		"norm":  math.Round(math.Sqrt(norm)*10000) / 10000,
+		"model": s.indexer.Embedder().Status().Model,
+	}
+	if strings.TrimSpace(body.Text2) != "" {
+		vec2, err := s.indexer.Embedder().Embed(ctx, body.Text2)
+		if err == nil && len(vec2) == len(vec) {
+			var dot float64
+			for i := range vec {
+				dot += float64(vec[i]) * float64(vec2[i])
+			}
+			resp["cosine"] = math.Round(dot*10000) / 10000
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+// aEmbeddingBackfill 为历史文档补向量（后台执行，进度见 /admin/embedding）。
+func (s *Server) aEmbeddingBackfill(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Limit int `json:"limit"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	if body.Limit <= 0 {
+		body.Limit = 2000
+	}
+	if body.Limit > 50000 {
+		body.Limit = 50000
+	}
+	if !s.indexer.Embedder().Enabled() {
+		writeErr(w, 400, "向量模型未就绪，无法补齐")
+		return
+	}
+	_, _, running := s.indexer.BackfillProgress()
+	if running {
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "running": true, "note": "已有补齐任务在运行"})
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		s.indexer.BackfillEmbeddings(ctx, body.Limit)
+	}()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "queued": true, "limit": body.Limit})
+}

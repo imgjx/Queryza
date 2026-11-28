@@ -155,7 +155,7 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	vec := map[int64]float64{}
 	mode := "keyword"
 	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
-		if qv, err := s.embedder.Embed(ctx, query); err == nil && len(qv) > 0 {
+		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
 			rows, err := s.db.QueryContext(ctx, `SELECT id,embedding FROM documents
 				WHERE embedding IS NOT NULL AND embedding_dim=? LIMIT 5000`, len(qv))
