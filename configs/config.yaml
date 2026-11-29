@@ -111,8 +111,8 @@ embedding:
   model: "awaembdding-v1-flash"
   dim: 256
   timeout_sec: 20
-  # local：内置模型目录只有三个，顺序固定
-  #   awaembdding-v1-flash（256 维）/ bge-zh-small（512 维）/ m3e（512 维）
+  # local：内置模型目录五个，顺序固定（第一个为主推）
+  #   awaembdding-v1-flash（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）
   models_dir: data/models
   threads: 8              # 0 = GOMAXPROCS
   endpoint: auto          # auto（先官方后镜像）| official | mirror
@@ -120,6 +120,8 @@ embedding:
   auto_backfill: true     # 模型就绪后自动补齐历史文档向量
   batch_size: 8
   query_prefix: ""        # 留空用模型自带查询指令（BGE 系列）
+  # 本地量化：auto = 模型自带量化权重优先，没有则本机 int8 量化（内存约 1/4）；off = 不量化
+  quantize: auto
 
 limits:
   max_db_docs_per_node: 1000000

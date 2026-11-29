@@ -269,10 +269,11 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 				"max_redis_docs":         s.cfg.Limits.MaxRedisDocs,
 				"mode":                   s.cfg.Crawler.Mode,
 				"proxy_group":            s.cfg.Crawler.ProxyGroup,
+				"shard_docs":             s.cfg.Cluster.ShardDocsPerNode,
 			},
 			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "embedding"},
 			"self_id":            s.cfg.Cluster.NodeID,
-			"models":             embedding.Catalog,
+			"models":             s.embeddingModels(),
 			"embedding_global":   publicEmbedding(s.cfg.GlobalEmbedding()),
 			"embedding_override": ov[nodeID].Embedding,
 			"embedding_status":   s.embeddingStatusFor(nodeID),
@@ -514,13 +515,14 @@ func (s *Server) aKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name      string `json:"name"`
-		QPS       int    `json:"qps_limit"`
-		Daily     int    `json:"daily_quota"`
-		ResultMax int    `json:"result_max"`
+		Name      string   `json:"name"`
+		QPS       int      `json:"qps_limit"`
+		Daily     int      `json:"daily_quota"`
+		ResultMax int      `json:"result_max"`
+		Scopes    []string `json:"scopes"`
 	}
 	json.NewDecoder(r.Body).Decode(&body)
-	raw, k, err := s.keys.Create(ctx, body.Name, body.QPS, body.Daily, body.ResultMax)
+	raw, k, err := s.keys.Create(ctx, body.Name, body.QPS, body.Daily, body.ResultMax, body.Scopes)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -602,6 +604,7 @@ func publicEmbedding(e config.EmbeddingConfig) map[string]interface{} {
 		"models_dir": e.ModelsDir, "endpoint": e.Endpoint,
 		"auto_download": e.AutoDownload, "auto_backfill": e.AutoBackfill,
 		"batch_size": e.BatchSize, "timeout_sec": e.Timeout,
+		"quantize":    e.Quantize,
 		"api_key_set": e.APIKey != "",
 	}
 }
@@ -824,6 +827,19 @@ func hashOf(u string) string { return crawler.URLHash(u) }
 // ---------- 向量模型 ----------
 
 // aEmbedding 返回内置模型、当前节点状态、所有节点上报的状态与补齐进度。
+// embeddingModels 返回模型目录 + 本节点是否已下载，供后台页面与节点配置共用。
+func (s *Server) embeddingModels() []map[string]interface{} {
+	hub := embedding.NewHub(s.cfg.Embedding.ModelsDir, s.cfg.Embedding.Endpoint)
+	out := make([]map[string]interface{}, 0, len(embedding.Catalog))
+	for i := range embedding.Catalog {
+		sp := &embedding.Catalog[i]
+		out = append(out, map[string]interface{}{
+			"spec": sp, "downloaded": hub.Local(sp), "dir": hub.ModelDir(sp),
+		})
+	}
+	return out
+}
+
 func (s *Server) aEmbedding(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	total, embedded := s.indexer.EmbeddingStats(ctx)
@@ -831,14 +847,7 @@ func (s *Server) aEmbedding(w http.ResponseWriter, r *http.Request) {
 	st.EmbeddedDocs = embedded
 	s.indexer.Embedder().Manager().SetEmbeddedDocs(embedded)
 
-	hub := embedding.NewHub(s.cfg.Embedding.ModelsDir, s.cfg.Embedding.Endpoint)
-	models := make([]map[string]interface{}, 0, len(embedding.Catalog))
-	for i := range embedding.Catalog {
-		sp := &embedding.Catalog[i]
-		models = append(models, map[string]interface{}{
-			"spec": sp, "downloaded": hub.Local(sp), "dir": hub.ModelDir(sp),
-		})
-	}
+	models := s.embeddingModels()
 	nodes := make([]map[string]interface{}, 0, 8)
 	for _, n := range s.master.ListNodes() {
 		nodes = append(nodes, map[string]interface{}{

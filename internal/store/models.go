@@ -78,6 +78,7 @@ type APIKey struct {
 	DailyQuota int        `json:"daily_quota"`
 	DailyUsed  int        `json:"daily_used"`
 	ResultMax  int        `json:"result_max"`
+	Scopes     string     `json:"scopes"`
 	Enabled    bool       `json:"enabled"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`

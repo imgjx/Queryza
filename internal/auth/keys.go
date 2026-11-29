@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"queryza/internal/store"
@@ -31,7 +32,57 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func (m *Manager) Create(ctx context.Context, name string, qps, daily, resultMax int) (string, *store.APIKey, error) {
+// AllScopes 是密钥可授予的全部权限。admin 表示全部（含未来新增）。
+var AllScopes = []string{"search", "doc:weight", "domain:weight", "crawl:submit"}
+
+// NormalizeScopes 去重、过滤未知项；空列表默认只给检索。
+func NormalizeScopes(in []string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		s = strings.TrimSpace(strings.ToLower(s))
+		if s == "" || seen[s] {
+			continue
+		}
+		if s == "admin" {
+			return "admin"
+		}
+		ok := false
+		for _, a := range AllScopes {
+			if a == s {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return "search"
+	}
+	return strings.Join(out, ",")
+}
+
+// HasScope 判断密钥是否具备某项权限；admin 通吃。
+func HasScope(k *store.APIKey, scope string) bool {
+	if k == nil {
+		return false
+	}
+	if k.Scopes == "admin" {
+		return true
+	}
+	for _, s := range strings.Split(k.Scopes, ",") {
+		if strings.TrimSpace(s) == scope {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) Create(ctx context.Context, name string, qps, daily, resultMax int, scopes []string) (string, *store.APIKey, error) {
 	if qps <= 0 {
 		qps = 10
 	}
@@ -44,15 +95,16 @@ func (m *Manager) Create(ctx context.Context, name string, qps, daily, resultMax
 	raw := "qz_" + randomHex(20)
 	h := hashKey(raw)
 	prefix := raw[:10]
-	res, err := m.db.ExecContext(ctx, `INSERT INTO api_keys(key_hash,key_prefix,name,qps_limit,daily_quota,result_max,enabled)
-		VALUES(?,?,?,?,?,?,1)`, h, prefix, name, qps, daily, resultMax)
+	scopeStr := NormalizeScopes(scopes)
+	res, err := m.db.ExecContext(ctx, `INSERT INTO api_keys(key_hash,key_prefix,name,qps_limit,daily_quota,result_max,scopes,enabled)
+		VALUES(?,?,?,?,?,?,?,1)`, h, prefix, name, qps, daily, resultMax, scopeStr)
 	if err != nil {
 		return "", nil, err
 	}
 	id, _ := res.LastInsertId()
 	return raw, &store.APIKey{
 		ID: id, KeyPrefix: prefix, Name: name, QPSLimit: qps, DailyQuota: daily,
-		ResultMax: resultMax, Enabled: true, CreatedAt: time.Now(),
+		ResultMax: resultMax, Scopes: scopeStr, Enabled: true, CreatedAt: time.Now(),
 	}, nil
 }
 
@@ -61,6 +113,7 @@ var (
 	ErrDisabled   = fmt.Errorf("API Key 已禁用")
 	ErrQPS        = fmt.Errorf("超出 QPS 限制")
 	ErrQuota      = fmt.Errorf("超出每日调用配额")
+	ErrForbidden  = fmt.Errorf("该密钥没有此操作权限")
 )
 
 func (m *Manager) Verify(ctx context.Context, raw string) (*store.APIKey, error) {
@@ -70,9 +123,9 @@ func (m *Manager) Verify(ctx context.Context, raw string) (*store.APIKey, error)
 	h := hashKey(raw)
 	k := &store.APIKey{}
 	var lastUsed *time.Time
-	err := m.db.QueryRowContext(ctx, `SELECT id,key_prefix,name,qps_limit,daily_quota,daily_used,result_max,enabled,created_at,last_used_at
+	err := m.db.QueryRowContext(ctx, `SELECT id,key_prefix,name,qps_limit,daily_quota,daily_used,result_max,scopes,enabled,created_at,last_used_at
 		FROM api_keys WHERE key_hash=?`, h).Scan(&k.ID, &k.KeyPrefix, &k.Name, &k.QPSLimit, &k.DailyQuota,
-		&k.DailyUsed, &k.ResultMax, &k.Enabled, &k.CreatedAt, &lastUsed)
+		&k.DailyUsed, &k.ResultMax, &k.Scopes, &k.Enabled, &k.CreatedAt, &lastUsed)
 	if err != nil {
 		return nil, ErrInvalidKey
 	}
@@ -99,7 +152,7 @@ func (m *Manager) Verify(ctx context.Context, raw string) (*store.APIKey, error)
 }
 
 func (m *Manager) List(ctx context.Context) ([]store.APIKey, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id,key_prefix,name,qps_limit,daily_quota,daily_used,result_max,enabled,created_at,last_used_at
+	rows, err := m.db.QueryContext(ctx, `SELECT id,key_prefix,name,qps_limit,daily_quota,daily_used,result_max,scopes,enabled,created_at,last_used_at
 		FROM api_keys ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
@@ -110,7 +163,7 @@ func (m *Manager) List(ctx context.Context) ([]store.APIKey, error) {
 		var k store.APIKey
 		var lastUsed *time.Time
 		if rows.Scan(&k.ID, &k.KeyPrefix, &k.Name, &k.QPSLimit, &k.DailyQuota, &k.DailyUsed,
-			&k.ResultMax, &k.Enabled, &k.CreatedAt, &lastUsed) == nil {
+			&k.ResultMax, &k.Scopes, &k.Enabled, &k.CreatedAt, &lastUsed) == nil {
 			k.LastUsedAt = lastUsed
 			out = append(out, k)
 		}

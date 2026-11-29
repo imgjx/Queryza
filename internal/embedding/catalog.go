@@ -23,11 +23,14 @@ type ModelSpec struct {
 	Languages   []string `json:"languages"`
 	Desc        string   `json:"desc"`
 	DescEN      string   `json:"desc_en"`
+	// QuantFiles 模型仓库自带的量化权重（如 model.int8.safetensors）。
+	// 存在时优先使用，避免节点重复量化；为空则在本机做 int8 量化。
+	QuantFiles []string `json:"quant_files,omitempty"`
 	// Eps 层归一化 epsilon，0 表示按模型类型取默认值。
 	Eps float64 `json:"-"`
 }
 
-// Catalog 内置模型，顺序固定：awaembedding → bge → m3e。
+// Catalog 内置模型。顺序固定，第一个是主推模型（awa）。
 var Catalog = []ModelSpec{
 	{
 		ID: "awaembdding-v1-flash", Name: "awaembedding-v1-flash",
@@ -35,9 +38,9 @@ var Catalog = []ModelSpec{
 		Arch: "awa", Dim: 256, Pooling: "mean",
 		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
 		SizeMB:    48,
-		Languages: []string{"zh", "multilingual"},
-		Desc:      "12M 参数的轻量中文向量模型，CPU 上最快，256 维，适合本地实时检索。",
-		DescEN:    "12M-parameter lightweight Chinese embedding model. Fastest on CPU, 256-dim, built for local real-time retrieval.",
+		Languages: []string{"zh"},
+		Desc:      "12M 参数的中文向量模型，CPU 上最快，256 维，适合本地实时检索与大库容量。",
+		DescEN:    "12M-parameter Chinese embedding model. Fastest on CPU, 256-dim, built for real-time local retrieval.",
 	},
 	{
 		ID: "bge-zh-small", Name: "bge-small-zh-v1.5",
@@ -51,6 +54,18 @@ var Catalog = []ModelSpec{
 		DescEN:      "BGE small Chinese model, 4 layers / 512-dim. Stable Chinese semantics; query instruction is added automatically.",
 	},
 	{
+		ID: "bge-zh-base", Name: "bge-base-zh-v1.5",
+		Repo: "BAAI/bge-base-zh-v1.5", URL: "https://huggingface.co/BAAI/bge-base-zh-v1.5",
+		Arch: "bert", Dim: 768, Pooling: "cls",
+		QueryPrefix: "为这个句子生成表示以用于检索相关文章：",
+		// 该仓库只提供 pytorch_model.bin（无 safetensors）
+		Files:     []string{"pytorch_model.bin", "tokenizer.json", "config.json", "1_Pooling/config.json"},
+		SizeMB:    400,
+		Languages: []string{"zh", "en"},
+		Desc:      "BGE 中文 base 模型，12 层 768 维，语义质量比 small 更好，占用也更大。",
+		DescEN:    "BGE base Chinese model, 12 layers / 768-dim. Better semantic quality than small, at higher memory cost.",
+	},
+	{
 		ID: "m3e", Name: "m3e-small",
 		Repo: "moka-ai/m3e-small", URL: "https://huggingface.co/moka-ai/m3e-small",
 		Arch: "bert", Dim: 512, Pooling: "mean",
@@ -59,6 +74,16 @@ var Catalog = []ModelSpec{
 		Languages: []string{"zh"},
 		Desc:      "M3E 中文小模型，均值池化，对长句与口语化文本更稳。",
 		DescEN:    "M3E small Chinese model with mean pooling; steadier on long and colloquial text.",
+	},
+	{
+		ID: "m3e-base", Name: "m3e-base",
+		Repo: "moka-ai/m3e-base", URL: "https://huggingface.co/moka-ai/m3e-base",
+		Arch: "bert", Dim: 768, Pooling: "mean",
+		Files:     []string{"pytorch_model.bin", "tokenizer.json", "config.json", "1_Pooling/config.json"},
+		SizeMB:    400,
+		Languages: []string{"zh"},
+		Desc:      "M3E 中文 base 模型，12 层 768 维，长文本语义更丰富。",
+		DescEN:    "M3E base Chinese model, 12 layers / 768-dim; richer semantics on long text.",
 	},
 }
 
@@ -80,8 +105,12 @@ func ResolveModel(id string) *ModelSpec {
 		return &Catalog[0]
 	case "bge", "bgezh", "bgesmall", "bgezhsmall", "bgesmallzhv15":
 		return &Catalog[1]
-	case "m3esmall", "m3e":
+	case "bgebase", "bgezhbase", "bgebasezhv15":
 		return &Catalog[2]
+	case "m3esmall", "m3e":
+		return &Catalog[3]
+	case "m3ebase":
+		return &Catalog[4]
 	}
 	for i := range Catalog {
 		if norm(Catalog[i].ID) == norm(id) || norm(Catalog[i].Name) == norm(id) {
@@ -107,6 +136,7 @@ type Status struct {
 	ModelName    string    `json:"model_name"`
 	Dim          int       `json:"dim"`
 	Pooling      string    `json:"pooling"`
+	Quant        string    `json:"quant"` // off | int8-model | int8-local
 	Threads      int       `json:"threads"`
 	Endpoint     string    `json:"endpoint"`
 	Dir          string    `json:"dir"`

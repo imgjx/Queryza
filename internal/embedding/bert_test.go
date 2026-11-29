@@ -46,7 +46,7 @@ func TestBertModels(t *testing.T) {
 					}
 				}
 			}
-			enc, err := newEncoder(c.dir, spec, 4)
+			enc, _, err := newEncoder(c.dir, spec, 4, "off")
 			if err != nil {
 				t.Fatal(err)
 			}

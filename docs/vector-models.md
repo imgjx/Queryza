@@ -12,9 +12,11 @@ The catalog is fixed and ordered — the first entry is the default.
 
 | # | Model ID | Display name | Dim | Pooling | Size | Languages | Open source |
 |---|---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | Chinese (multilingual incidental) | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
+| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | Chinese | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | Chinese, English | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
-| 3 | `m3e` | m3e-small | 512 | mean | 100 MB | Chinese | <https://huggingface.co/moka-ai/m3e-small> |
+| 3 | `bge-zh-base` | bge-base-zh-v1.5 | 768 | cls | 400 MB | Chinese, English | <https://huggingface.co/BAAI/bge-base-zh-v1.5> |
+| 4 | `m3e` | m3e-small | 512 | mean | 100 MB | Chinese | <https://huggingface.co/moka-ai/m3e-small> |
+| 5 | `m3e-base` | m3e-base | 768 | mean | 400 MB | Chinese | <https://huggingface.co/moka-ai/m3e-base> |
 
 ### 1. awaembdding-v1-flash
 
@@ -36,12 +38,24 @@ The catalog is fixed and ordered — the first entry is the default.
 - Ships a query instruction (`为这个句子生成表示以用于检索相关文章：`) that Queryza adds **only** on `EmbedQuery`, never on document embedding — this is how BGE models are meant to be used.
 - Strong general Chinese semantics; 512 dims.
 
-### 3. m3e-small
+### 3. bge-base-zh-v1.5
+
+- Open source: <https://huggingface.co/BAAI/bge-base-zh-v1.5>
+- Architecture: BERT, 12 layers, 768 dims, CLS pooling; same query instruction as bge-small.
+- Noticeably better recall on longer Chinese text than the small model; roughly 4× the memory and slower per encode.
+
+### 4. m3e-small
 
 - Open source: <https://huggingface.co/moka-ai/m3e-small>
 - Architecture: BERT, mean pooling.
 - Steadier than CLS pooling on long and colloquial text; 512 dims.
 - No query instruction.
+
+### 5. m3e-base
+
+- Open source: <https://huggingface.co/moka-ai/m3e-base>
+- Architecture: BERT, 12 layers, 768 dims, mean pooling; no query instruction.
+- Richer semantics on long documents; the same anisotropy as m3e-small applies, so recalibrate any fixed threshold.
 
 ## Deployment modes
 
@@ -76,11 +90,31 @@ data/models/awaembdding-v1-flash/
 
 A download that fails midway switches to the other source and retries; files are written to `<name>.part` and renamed when complete, so an interrupted download never leaves a half-valid model behind. Every file listed in the model spec is fetched — weights, tokenizer, config, pooling config.
 
-`embedding.auto_download: true` makes the node fetch a missing model when it starts. In the admin console the same thing is one click on the model card, with a per-file progress bar.
+`embedding.auto_download: true` makes the node fetch a missing model when it starts. In the admin console, pick the model in **Vector models → Configure** and tick *Download model if missing*; the model page shows a per-file progress bar.
 
 #### Threads
 
 `embedding.threads` (0 = `GOMAXPROCS`). Matrix multiplication is split by row or by output dimension, attention by head. On a 32-core machine 8 threads is usually the sweet spot — beyond that memory bandwidth becomes the limit.
+
+### Quantization
+
+`quantize: auto` (the default) keeps local weights in **int8**, about 1/4 of the fp32 memory. The order is:
+
+1. if the repo ships its own quantized weights — `model.int8.safetensors` with a matching `.scale` tensor — they are applied first;
+2. whatever is left is quantized on the node at load time — symmetric, in **blocks of 64 values** (`scale = max|x| / 127` per block), which keeps cosine error under 0.02 % even at 768 dims.
+
+Only 2-D matrices above 16 K elements are quantized; token embeddings and the whitening matrix stay fp32 because they are read row-by-row rather than through the matrix kernel.
+
+At inference each layer is dequantized into a reusable buffer right before the matmul, so the steady-state memory is one layer plus int8 weights, and the extra cost is the dequantization pass — measured at **+8–20 % latency**:
+
+| Model | Dim | fp32 | int8 | cos(fp32, int8) |
+|---|---|---|---|---|
+| awaembdding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
+| bge-small-zh-v1.5 | 512 | 42.4 ms | 48.8 ms | 0.99981 |
+| bge-base-zh-v1.5 | 768 | 233 ms | 262 ms | 0.99987 |
+| m3e-small | 512 | 42.9 ms | 49.9 ms | 0.99993 |
+
+`quantize: off` keeps fp32: fastest encoding, 4× memory. Dimensions never change, but vectors from different settings are not comparable at the margin — re-run the backfill after switching.
 
 ### OpenAI-compatible (`provider: openai`)
 

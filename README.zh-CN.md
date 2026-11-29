@@ -72,13 +72,15 @@ query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN�
 
 ## 向量模型
 
-内置三个模型，顺序固定，第一个为默认：
+内置五个模型，顺序固定，第一个是默认、也是多数场景的推荐：
 
 | # | 模型 | 维度 | 体积 | 池化 | 语言 | 开源地址 |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | 中文为主（其他语言能力弱） | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | 中文 | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | 中 / 英 | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
-| 3 | `m3e-small` | 512 | 100 MB | mean | 中文 | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
+| 3 | `bge-base-zh-v1.5` | 768 | 400 MB | cls | 中 / 英 | [huggingface.co/BAAI/bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) |
+| 4 | `m3e-small` | 512 | 100 MB | mean | 中文 | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
+| 5 | `m3e-base` | 768 | 400 MB | mean | 中文 | [huggingface.co/moka-ai/m3e-base](https://huggingface.co/moka-ai/m3e-base) |
 
 两种部署形态：
 
@@ -112,6 +114,15 @@ nodes:
 ```
 
 后台改完的配置通过心跳响应下发给子节点，子节点不需要读主节点数据库。Provider 原子热切换：模型下载或加载期间，旧 Provider 继续对外服务。
+
+### 量化
+
+本地模型默认做 **int8 分块量化**（每 64 个元素一块，`quantize: auto`），权重常驻内存约为 fp32 的 **1/4**，代价是编码延迟增加约 15–20%；与 fp32 的余弦相似度在每个内置模型上都高于 0.9998。有两条路径：
+
+1. 模型仓库自带量化权重（`model.int8.safetensors` 与对应 `.scale` 张量）时，直接使用；
+2. 否则在节点加载时本地量化，不需要额外文件、不需要 Python、也不用重新下载。
+
+`quantize: off` 保持 fp32（编码最快、内存 4 倍）。量化不改变向量维度，但不同设置产出的向量在边际上不可直接比较，切换后建议重新补齐。
 
 模型说明、精度验证与性能数据见 [`docs/vector-models.zh-CN.md`](docs/vector-models.zh-CN.md)。
 
@@ -284,7 +295,40 @@ curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
 `total` 是倒排真实召回量；`pages` 按 `size` 算好，直接拿来渲染分页条即可。
 `top_k` 仍作为 `size` 的别名兼容旧调用。
 
-### 3. 集群部署
+### 3. 自动化 API（按权限授权）
+
+API 密钥带权限位，默认只有 `search`；写操作各自需要单独授权，`admin` 表示全部。
+
+| 权限 | 接口 | 用途 |
+|---|---|---|
+| `search` | `GET/POST /api/v1/search`、`/api/v1/suggest` | 检索 |
+| `doc:weight` | `POST /api/v1/manage/weight/doc` | 按 `id` 或 `url` 调整单个页面的 `site_weight` |
+| `domain:weight` | `POST /api/v1/manage/weight/domain` | 调整某站点全部页面的 `site_weight` |
+| `crawl:submit` | `POST /api/v1/manage/crawl` | 手动提交抓取，单次最多 500 条（默认优先级 80） |
+
+```bash
+# 查看密钥权限
+curl -H "X-API-Key: qz_xxx" http://127.0.0.1:8080/api/v1/manage/whoami
+
+# 页面权重（0.1–5.0，1.0 为中性）
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/post/1","weight":2.0}' \
+  http://127.0.0.1:8080/api/v1/manage/weight/doc
+
+# 站点权重：该域名下所有文档
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"domain":"example.com","weight":1.5}' \
+  http://127.0.0.1:8080/api/v1/manage/weight/domain
+
+# 提交页面抓取
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"urls":["https://example.com/post/2"]}' \
+  http://127.0.0.1:8080/api/v1/manage/crawl
+```
+
+权重改完立即生效：SQL 路径直接读行上的 `site_weight`，内存索引同步更新。
+
+### 4. 集群部署
 
 主节点：
 
@@ -327,6 +371,10 @@ curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
 
 **节点鉴权**：`/internal/register|heartbeat|search` 全部要求签名头
 （`X-QZ-Node` / `X-QZ-Ts` / `X-QZ-Sign`），密钥一节点一把，时间戳偏移超过 5 分钟直接拒绝。
+
+### 分片增长
+
+每个域名默认一个分片。各节点每分钟上报一次本库各域名的文档量；某域名超过该节点的 `shard_docs` 容量时，主节点把分片数提到 `ceil(文档数 / 容量)`（上限 16），并把新分片分给其它节点。已入库的文档不迁移，新 URL 在入队时按 `hash(url) % 分片数` 落位。容量按节点生效：`nodes.<id>.shard_docs` 覆盖 `cluster.shard_docs_per_node`。
 
 ## 配置要点
 
@@ -403,7 +451,7 @@ nodes:
 | 副本 | 每个域名 1 主 1 副；主副本宕机后由副本代查，结果不中断 |
 | 鉴权 | 无签名 / 伪造签名 / 未注册节点均返回 401 |
 | 规则命中 | cnblogs、ithome、infoq、jianshu、douban、sspai 等按各自规则抽取 |
-| 向量 | `awaembdding-v1-flash` 本地推理，256 维，索引 3467 篇、覆盖率 80%（仍在补齐），缓存命中约 7ms |
+| 向量 | `awaembdding-v1-flash` 本地推理，256 维 int8，3467 篇全部完成向量化，缓存命中约 7ms |
 
 ### 性能（0.1.1 优化后）
 

@@ -44,6 +44,9 @@ type Indexer struct {
 // SetMemIndex 挂载内存倒排索引（可为 nil）。
 func (ix *Indexer) SetMemIndex(m *MemIndex) { ix.mem = m }
 
+// Mem 返回内存索引，供权重调整后同步。
+func (ix *Indexer) Mem() *MemIndex { return ix.mem }
+
 func NewIndexer(db *store.DB, cache *store.Cache, limits config.LimitsConfig, embedder *Embedder) *Indexer {
 	ix := &Indexer{db: db, cache: cache, limits: limits, embedder: embedder}
 	ix.batch = newBatcher(ix)

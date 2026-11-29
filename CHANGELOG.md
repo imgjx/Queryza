@@ -4,7 +4,7 @@
 
 ## [0.1.3] - 2026-11-29
 
-本轮三件事：**中英文界面**、**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容两种形态）、**sitemap 自动发现**。未发布，仅本地构建。
+本轮六块内容：**中英文界面**、**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容）、**int8 量化**、**sitemap 自动发现**、**按权限分级的自动化 API**、**分片超限自动拆分**。未发布，仅本地构建。
 
 ### 多语言
 
@@ -21,8 +21,9 @@
 - 新增 `internal/embedding`：
   - **纯 Go 推理**，不依赖 Python / ONNX Runtime / libtorch。自研 pickle 解释器读 `model.pt` / `pytorch_model.bin`，
     自研 safetensors 解析；两套分词器（byte-level BPE、WordPiece + `BertNormalizer`），支持 `added_tokens` 与 `TemplateProcessing`。
-  - **模型目录**固定三个、顺序不变：`awaembdding-v1-flash`（256 维）→ `bge-small-zh-v1.5`（512 维，CLS）→
-    `m3e-small`（512 维，mean）。每个模型带开源地址、体积、维度、池化方式与中英文简介。
+  - **模型目录**五个、顺序不变：`awaembdding-v1-flash`（256 维，主推）→ `bge-small-zh-v1.5`（512 维，CLS）→
+    `bge-base-zh-v1.5`（768 维，CLS）→ `m3e-small`（512 维，mean）→ `m3e-base`（768 维，mean）。
+    每个模型带开源地址、体积、维度、池化方式与中英文简介。
   - **动态下载**：先探测 Hugging Face 官方，不通则自动切 `hf-mirror.com`，结果缓存 10 分钟；下载失败换源重试，
     文件 `.part` 后原子改名；权重、tokenizer、config、pooling 配置一并下载。
   - **OpenAI 兼容 Provider**：批量 `input`、按 `index` 回填，兼容 OpenAI / 硅基流动 / DashScope / vLLM / Ollama。
@@ -40,8 +41,9 @@
 - 解析集中在 `config.EmbeddingFrom(base, override)`，两条路径产出同一结构体。
 - 子节点通过**心跳响应**拿到 `override` 与 `embedding_global`，不需要读主节点库；
   主节点再以配置指纹轮询兜底。
-- 后台新增「向量模型」页：状态卡、内置模型卡片（下载 / 进度 / 已下载徽标 / 开源地址）、
-  节点向量状态表、补齐进度。
+- 后台「向量模型」页改为**节点视角**：整体可用率、就绪/在线节点数、已向量化文档、覆盖率，
+  下面一张表逐节点显示部署方式、模型、量化、维度、线程、状态，点「配置」直接改该节点。
+  不再展示单模型的大卡片——多节点跑不同模型时那张卡片没有意义。
 - 节点配置弹窗加 `继承全局 / 本节点独立` 分段控件；系统配置页的向量段改为可编辑（空 `api_key` 不覆盖原值）。
 
 ### Sitemap 自动发现
@@ -52,6 +54,38 @@
 - 入队优先级高于普通扩散链接、低于种子，仍走 `prepareTasks` 的分片归属判断，多节点下不会抢别人的分片。
 - 启动抓取后自动扫一遍本节点负责的域名；后台「任务控制」新增面板与「扫描 sitemap」按钮，展示域名 / 文件 / 发现 / 入队 / 跳过 / 失败 / 耗时。
 - 新增配置：`crawler.sitemap`、`crawler.sitemap_max_urls`、`crawler.sitemap_max_files`、`crawler.sitemap_max_domains`，后台系统配置里可开关。
+
+### 量化
+
+- `embedding.quantize`（默认 `auto`）：本地权重按行对称 int8 量化，常驻内存约 fp32 的 1/4。
+- 模型仓库自带量化权重（`model.int8.safetensors` + `.scale`）时优先使用；没有则在节点加载时本地量化。
+- 按 **64 个元素一块**分块量化（不是整行一个 scale），768 维模型的精度也从 0.989 提到 0.9999。
+- 推理时按层还原到复用缓冲（`sync.Pool`），避免每次前向分配整层矩阵，延迟只增加 15–20%。
+- 词向量与 whitening 矩阵不量化（按行直读，不走矩阵内核）。
+- 精度：cos(fp32, int8) ≥0.9998（awa 0.99991 / bge-small 0.99981 / bge-base 0.99987 / m3e 0.99993）；节点配置里可切 `off` 保持 fp32。
+- 节点级配置新增 `quantize` 字段。
+
+### 自动化 API（按权限）
+
+- `api_keys` 新增 `scopes`，默认 `search`；支持 `doc:weight`、`domain:weight`、`crawl:submit`、`admin`。
+- 新增 `/api/v1/manage/*`，用 API Key 鉴权并按 scope 授权：
+  - `POST /manage/weight/doc` 调单页 `site_weight`（按 `id` 或 `url`）；
+  - `POST /manage/weight/domain` 调整站权重；
+  - `POST /manage/crawl` 手动提交抓取（最多 500 条，优先级 80）；
+  - `GET /manage/whoami` 查看自己的权限与配额。
+- 权重改完立即生效，内存索引同步更新（`MemIndex.SetSiteWeight`）。
+- 后台密钥页支持勾选权限，列表展示每个密钥的权限徽标。
+
+### 分片超限上报
+
+- 节点每 6 次心跳（约 1 分钟）统计本库各域名文档量，超过自身容量一半即上报主节点。
+- 主节点按上报节点给出的容量计算 `ceil(文档数 / 容量)`（上限 16），超出当前分片数才调整。
+- 容量支持节点级覆盖：`nodes.<id>.shard_docs`；未配置则用 `cluster.shard_docs_per_node`。
+- 已入库文档不迁移；新 URL 在入队时按 `hash(url) % 分片数` 路由，`SyncOwned` 后生效。
+
+### 其他
+
+- 侧栏导航加 `min-height:0` 与细滚动条，菜单变多时不再顶出可视区。
 
 ### 调整
 

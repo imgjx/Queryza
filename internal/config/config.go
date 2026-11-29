@@ -125,28 +125,30 @@ type SearchConfig struct {
 }
 
 type EmbeddingConfig struct {
-	Enabled bool `yaml:"enabled"`
+	Enabled bool `yaml:"enabled" json:"enabled"`
 	// Provider：openai（OpenAI 兼容接口，可多节点共用）| local（本节点本地推理）
-	Provider string `yaml:"provider"`
-	BaseURL  string `yaml:"base_url"` // OpenAI 兼容，如 https://api.openai.com/v1
-	APIKey   string `yaml:"api_key"`
-	Model    string `yaml:"model"` // local 为内置模型 ID；openai 为接口模型名
-	Dim      int    `yaml:"dim"`
-	Timeout  int    `yaml:"timeout_sec"`
+	Provider string `yaml:"provider" json:"provider"`
+	BaseURL  string `yaml:"base_url" json:"base_url"` // OpenAI 兼容，如 https://api.openai.com/v1
+	APIKey   string `yaml:"api_key" json:"api_key"`
+	Model    string `yaml:"model" json:"model"` // local 为内置模型 ID；openai 为接口模型名
+	Dim      int    `yaml:"dim" json:"dim"`
+	Timeout  int    `yaml:"timeout_sec" json:"timeout_sec"`
 	// Threads 本地推理线程数，0 表示自动
-	Threads int `yaml:"threads"`
+	Threads int `yaml:"threads" json:"threads"`
 	// ModelsDir 本地模型存放目录
-	ModelsDir string `yaml:"models_dir"`
+	ModelsDir string `yaml:"models_dir" json:"models_dir"`
 	// Endpoint：auto（先官方后镜像）| official | mirror
-	Endpoint string `yaml:"endpoint"`
+	Endpoint string `yaml:"endpoint" json:"endpoint"`
 	// AutoDownload 本地模型缺失时自动下载
-	AutoDownload bool `yaml:"auto_download"`
+	AutoDownload bool `yaml:"auto_download" json:"auto_download"`
 	// AutoBackfill 向量模型就绪后自动补齐历史文档
-	AutoBackfill bool `yaml:"auto_backfill"`
+	AutoBackfill bool `yaml:"auto_backfill" json:"auto_backfill"`
 	// BatchSize 索引向量化的批大小
-	BatchSize int `yaml:"batch_size"`
+	BatchSize int `yaml:"batch_size" json:"batch_size"`
 	// QueryPrefix 覆盖模型自带的查询指令前缀
-	QueryPrefix string `yaml:"query_prefix"`
+	QueryPrefix string `yaml:"query_prefix" json:"query_prefix"`
+	// Quantize 本地模型量化：auto（模型自带量化权重优先，否则本机 int8 量化）| off
+	Quantize string `yaml:"quantize" json:"quantize"`
 }
 
 // NodeEmbedding 是节点级向量配置；nil 表示继承全局（即共用主配置）。
@@ -160,6 +162,7 @@ type NodeEmbedding struct {
 	Dim          *int    `yaml:"dim" json:"dim,omitempty"`
 	Threads      *int    `yaml:"threads" json:"threads,omitempty"`
 	AutoDownload *bool   `yaml:"auto_download" json:"auto_download,omitempty"`
+	Quantize     *string `yaml:"quantize" json:"quantize,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -187,6 +190,8 @@ type NodeOverride struct {
 	PerDomainIntervalMS *int `yaml:"per_domain_interval_ms" json:"per_domain_interval_ms,omitempty"`
 	// MaxPagesPerRun 本节点单次运行抓取上限
 	MaxPagesPerRun *int `yaml:"max_pages_per_run" json:"max_pages_per_run,omitempty"`
+	// ShardDocs 本节点单分片承载的文档上限；超限上报主节点拆片。0 表示继承全局
+	ShardDocs *int `yaml:"shard_docs" json:"shard_docs,omitempty"`
 	// Embedding 节点独立向量配置；nil 表示继承全局配置（共用 OpenAI 兼容服务）。
 	Embedding *NodeEmbedding `yaml:"embedding" json:"embedding,omitempty"`
 }
@@ -354,6 +359,9 @@ func EmbeddingFrom(base EmbeddingConfig, o NodeOverride) EmbeddingConfig {
 	if ne.AutoDownload != nil {
 		e.AutoDownload = *ne.AutoDownload
 	}
+	if ne.Quantize != nil {
+		e.Quantize = *ne.Quantize
+	}
 	return e
 }
 
@@ -397,6 +405,9 @@ func (c *Config) ApplyValues(o NodeOverride) {
 	}
 	if o.MaxPagesPerRun != nil && *o.MaxPagesPerRun >= 0 {
 		c.Crawler.MaxPagesPerRun = *o.MaxPagesPerRun
+	}
+	if o.ShardDocs != nil && *o.ShardDocs > 0 {
+		c.Cluster.ShardDocsPerNode = *o.ShardDocs
 	}
 	c.Embedding = c.EmbeddingFor(o)
 	if len(o.Headers) > 0 {

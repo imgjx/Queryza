@@ -151,6 +151,7 @@ var schema = []string{
 		daily_quota INT NOT NULL DEFAULT 10000,
 		daily_used INT NOT NULL DEFAULT 0,
 		result_max INT NOT NULL DEFAULT 50,
+		scopes VARCHAR(255) NOT NULL DEFAULT 'search',
 		enabled TINYINT NOT NULL DEFAULT 1,
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		last_used_at DATETIME NULL,
@@ -232,6 +233,7 @@ func (d *DB) Migrate() error {
 		{"documents", "shard", "shard INT NOT NULL DEFAULT 0"},
 		{"crawl_queue", "shard", "shard INT NOT NULL DEFAULT 0"},
 		{"domain_replicas", "shard", "shard INT NOT NULL DEFAULT 0"},
+		{"api_keys", "scopes", "scopes VARCHAR(255) NOT NULL DEFAULT 'search'"},
 	} {
 		d.ensureColumn(c.table, c.col, c.ddl)
 	}

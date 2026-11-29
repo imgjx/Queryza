@@ -72,13 +72,15 @@ query → normalize → C++ tokenizer → parallel recall (inverted BM25 / vecto
 
 ## Vector models
 
-Three built-in models, fixed order — the first one is the default:
+Five built-in models in a fixed order — the first is the default and the recommended one for most deployments:
 
 | # | Model | Dim | Size | Pooling | Languages | Open-source |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | zh (multilingual incidental) | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | zh | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | zh / en | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
-| 3 | `m3e-small` | 512 | 100 MB | mean | zh | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
+| 3 | `bge-base-zh-v1.5` | 768 | 400 MB | cls | zh / en | [huggingface.co/BAAI/bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) |
+| 4 | `m3e-small` | 512 | 100 MB | mean | zh | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
+| 5 | `m3e-base` | 768 | 400 MB | mean | zh | [huggingface.co/moka-ai/m3e-base](https://huggingface.co/moka-ai/m3e-base) |
 
 Two deployment modes:
 
@@ -112,6 +114,15 @@ nodes:
 ```
 
 Assignments pushed from the admin console reach child nodes through the heartbeat response, so a node never needs to read the master's database. The active provider is swapped atomically: while a model downloads or loads, the previous provider keeps serving.
+
+### Quantization
+
+Local models are quantized to **int8 in blocks of 64 values** by default (`quantize: auto`), which keeps weights at about **1/4 of the fp32 memory** at a cost of roughly 15–20 % latency. Cosine similarity against fp32 stays above 0.9998 on every built-in model. Two ways it happens:
+
+1. if the model repo ships its own quantized weights (`model.int8.safetensors` plus a `.scale` tensor), those are used as-is;
+2. otherwise the node quantizes the fp32 weights on load — no extra files, no Python, no re-download.
+
+Set `quantize: off` to keep fp32 weights (fastest encoding, 4× memory). Quantization does not change the vector dimension, but vectors produced with different settings are not comparable at the margin, so re-run the backfill after switching.
 
 Details, model notes and benchmarks: [`docs/vector-models.md`](docs/vector-models.md).
 
@@ -279,7 +290,40 @@ Response:
 `total` is the real number of documents recalled from the inverted index; `pages` is precomputed from `size`, ready to render a pager.
 `top_k` is still accepted as an alias of `size` for older clients.
 
-### 3. Cluster deployment
+### 3. Automation API (scoped keys)
+
+API keys carry scopes. `search` is granted by default; the write endpoints need their own scope, and `admin` covers everything.
+
+| Scope | Endpoint | Purpose |
+|---|---|---|
+| `search` | `GET/POST /api/v1/search`, `/api/v1/suggest` | retrieval |
+| `doc:weight` | `POST /api/v1/manage/weight/doc` | set `site_weight` for one page, by `id` or `url` |
+| `domain:weight` | `POST /api/v1/manage/weight/domain` | set `site_weight` for every page of a domain |
+| `crawl:submit` | `POST /api/v1/manage/crawl` | enqueue up to 500 URLs (priority 80 by default) |
+
+```bash
+# what can this key do?
+curl -H "X-API-Key: qz_xxx" http://127.0.0.1:8080/api/v1/manage/whoami
+
+# page weight (0.1–5.0, 1.0 is neutral)
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/post/1","weight":2.0}' \
+  http://127.0.0.1:8080/api/v1/manage/weight/doc
+
+# site weight: every document of that domain
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"domain":"example.com","weight":1.5}' \
+  http://127.0.0.1:8080/api/v1/manage/weight/domain
+
+# submit pages for crawling
+curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
+  -d '{"urls":["https://example.com/post/2"]}' \
+  http://127.0.0.1:8080/api/v1/manage/crawl
+```
+
+Weight changes take effect immediately: the SQL path reads `site_weight` from the row, and the in-memory index is updated in place.
+
+### 4. Cluster deployment
 
 Master:
 
@@ -314,6 +358,10 @@ The first start exchanges the token for a key and writes it to `data/node_identi
 **Replicas**: `-replica 2` keeps one copy of every domain on two nodes. Crawling is done by the primary, search only asks the primary; when it dies a replica answers, and after the heartbeat timeout it is promoted.
 
 **Node authentication**: `/internal/register|heartbeat|search` all require signature headers (`X-QZ-Node` / `X-QZ-Ts` / `X-QZ-Sign`), one key per node, with timestamps more than 5 minutes off rejected outright.
+
+### Shard growth
+
+A domain starts with one shard. Every node reports the document count of the domains it holds (once a minute); when a domain exceeds that node's `shard_docs` capacity, the master raises the shard count to `ceil(docs / shard_docs)` (capped at 16) and hands the new shards to other nodes. Documents already stored stay where they are — new URLs are routed by `hash(url) % shards` at enqueue time. Capacity is per node: `nodes.<id>.shard_docs` overrides `cluster.shard_docs_per_node`.
 
 ## Configuration highlights
 
@@ -390,7 +438,7 @@ Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 | Replicas | one primary and one replica per domain; search keeps working when the primary dies |
 | Auth | unsigned / forged / unregistered node all return 401 |
 | Rule hits | cnblogs, ithome, infoq, jianshu, douban, sspai extracted by their own rules |
-| Vector | `awaembdding-v1-flash` local, 256-dim, 3,467 documents in the index with 80 % coverage and still backfilling; ~7 ms per query on cache hit |
+| Vector | `awaembdding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; ~7 ms per query on cache hit |
 
 ### Performance (after the 0.1.1 optimisation pass)
 

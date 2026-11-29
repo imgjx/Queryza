@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -17,13 +18,68 @@ type encoder interface {
 
 // ---------- 张量运算 ----------
 
+// dequantRows 把 int8 权重按行还原为 float32。
+// 只对当前这一层的矩阵做，峰值内存是一个矩阵，常驻权重仍保持 1/4 大小。
+func dequantInto(out []float32, q *QTensor, threads int) {
+	rows, cols := q.Shape[0], q.Shape[1]
+	if threads < 1 {
+		threads = 1
+	}
+	if q.Block <= 0 {
+		// 按行量化（模型自带）
+		parallelFor(rows, threads, func(r0, r1 int) {
+			for r := r0; r < r1; r++ {
+				sc := q.Scale[r]
+				dst := out[r*cols : (r+1)*cols]
+				src := q.Data[r*cols : (r+1)*cols]
+				for i, v := range src {
+					dst[i] = float32(v) * sc
+				}
+			}
+		})
+		return
+	}
+	block := q.Block
+	nb := (cols + block - 1) / block
+	parallelFor(rows, threads, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			dst := out[r*cols : (r+1)*cols]
+			src := q.Data[r*cols : (r+1)*cols]
+			for b := 0; b < nb; b++ {
+				lo := b * block
+				hi := lo + block
+				if hi > cols {
+					hi = cols
+				}
+				sc := q.Scale[r*nb+b]
+				for i := lo; i < hi; i++ {
+					dst[i] = float32(src[i]) * sc
+				}
+			}
+		}
+	})
+}
+
 // linear 计算 y = x·Wᵀ + b，x 为 rows×in，W 为 out×in。
-// rows 足够时按行并行；单条文本时按输出维度并行。
+// 权重可能是 int8 量化格式：先按行还原这一个矩阵，再走原来的浮点点积。
+// 还原成本只占点积的 1/rows，速度与 fp32 基本一致，而权重常驻内存只有 1/4。
 func linear(x []float32, rows, in int, w *Tensor, b *Tensor, threads int) []float32 {
 	outDim := w.Shape[0]
 	out := make([]float32, rows*outDim)
 	if threads < 1 {
 		threads = 1
+	}
+	wd := w.Data
+	if wd == nil && w.Q != nil {
+		if v := w.pool.Get(); v != nil {
+			wd = *v.(*[]float32)
+		}
+		need := outDim * in
+		if len(wd) != need {
+			wd = make([]float32, need)
+		}
+		dequantInto(wd, w.Q, threads)
+		defer w.pool.Put(&wd)
 	}
 	if rows >= threads {
 		parallelFor(rows, threads, func(r0, r1 int) {
@@ -31,7 +87,7 @@ func linear(x []float32, rows, in int, w *Tensor, b *Tensor, threads int) []floa
 				xr := x[r*in : (r+1)*in]
 				or := out[r*outDim : (r+1)*outDim]
 				for o := 0; o < outDim; o++ {
-					wr := w.Data[o*in : (o+1)*in]
+					wr := wd[o*in : (o+1)*in]
 					var s float32
 					k := 0
 					for ; k+8 <= in; k += 8 {
@@ -56,7 +112,7 @@ func linear(x []float32, rows, in int, w *Tensor, b *Tensor, threads int) []floa
 			xr := x[r*in : (r+1)*in]
 			or := out[r*outDim : (r+1)*outDim]
 			for o := o0; o < o1; o++ {
-				wr := w.Data[o*in : (o+1)*in]
+				wr := wd[o*in : (o+1)*in]
 				var s float32
 				k := 0
 				for ; k+8 <= in; k += 8 {
@@ -439,10 +495,30 @@ func (m *awaModel) Encode(ids []int) ([]float32, error) {
 
 // ---------- 加载 ----------
 
-func newEncoder(dir string, spec *ModelSpec, threads int) (encoder, error) {
+// newEncoder 加载权重并构建编码器，同时返回量化状态标签。
+func newEncoder(dir string, spec *ModelSpec, threads int, quantize string) (encoder, string, error) {
 	w, err := LoadWeights(dir, spec)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	quant := "off"
+	if !strings.EqualFold(quantize, "off") && !strings.EqualFold(quantize, "none") {
+		fromModel := 0
+		for _, f := range spec.QuantFiles {
+			fromModel += w.ApplyQuantOverlay(dir, f)
+			if fromModel > 0 {
+				break
+			}
+		}
+		local := w.Quantize()
+		switch {
+		case fromModel > 0 && local > 0:
+			quant = "int8-mixed"
+		case fromModel > 0:
+			quant = "int8-model"
+		case local > 0:
+			quant = "int8-local"
+		}
 	}
 	if threads < 1 {
 		threads = runtime.NumCPU()
@@ -451,9 +527,11 @@ func newEncoder(dir string, spec *ModelSpec, threads int) (encoder, error) {
 		}
 	}
 	if spec.Arch == "awa" {
-		return buildAwa(w, threads)
+		e, err := buildAwa(w, threads)
+		return e, quant, err
 	}
-	return buildBert(w, spec, threads)
+	e, err := buildBert(w, spec, threads)
+	return e, quant, err
 }
 
 func buildAwa(w *Weights, threads int) (encoder, error) {

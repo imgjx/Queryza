@@ -12,9 +12,11 @@ Queryza 用两种 Provider 之一把文档转成向量，向量以 `BLOB` 存在
 
 | # | 模型 ID | 展示名 | 维度 | 池化 | 体积 | 语言 | 开源地址 |
 |---|---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | 中文为主（其他语言能力弱） | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
+| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | 中文 | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | 中 / 英 | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
-| 3 | `m3e` | m3e-small | 512 | mean | 100 MB | 中文 | <https://huggingface.co/moka-ai/m3e-small> |
+| 3 | `bge-zh-base` | bge-base-zh-v1.5 | 768 | cls | 400 MB | 中 / 英 | <https://huggingface.co/BAAI/bge-base-zh-v1.5> |
+| 4 | `m3e` | m3e-small | 512 | mean | 100 MB | 中文 | <https://huggingface.co/moka-ai/m3e-small> |
+| 5 | `m3e-base` | m3e-base | 768 | mean | 400 MB | 中文 | <https://huggingface.co/moka-ai/m3e-base> |
 
 ### 1. awaembdding-v1-flash
 
@@ -36,12 +38,24 @@ Queryza 用两种 Provider 之一把文档转成向量，向量以 `BLOB` 存在
 - 自带查询指令（`为这个句子生成表示以用于检索相关文章：`），Queryza **只在 `EmbedQuery` 时添加**，文档侧不加——这是 BGE 系列的推荐用法。
 - 中文通用语义强，512 维。
 
-### 3. m3e-small
+### 3. bge-base-zh-v1.5
+
+- 开源地址：<https://huggingface.co/BAAI/bge-base-zh-v1.5>
+- 结构：BERT，12 层，768 维，CLS 池化；查询指令与 bge-small 相同。
+- 长中文文本的召回明显好于 small，代价是内存约 4 倍、单条编码更慢。
+
+### 4. m3e-small
 
 - 开源地址：<https://huggingface.co/moka-ai/m3e-small>
 - 结构：BERT（`chinese_roberta_L-4_H-512`），4 层，均值池化。
 - 长句、口语化文本比 CLS 池化更稳；512 维。
 - 无查询指令。
+
+### 5. m3e-base
+
+- 开源地址：<https://huggingface.co/moka-ai/m3e-base>
+- 结构：BERT，12 层，768 维，均值池化；无查询指令。
+- 长文档语义更丰富；与 m3e-small 一样存在各向异性，固定阈值需要重新标定。
 
 ## 部署形态
 
@@ -76,11 +90,31 @@ data/models/awaembdding-v1-flash/
 
 下载中途失败会自动换源重试；文件先写 `<name>.part`，完成后改名，中断不会留下半残模型。模型规格里列出的每个文件都会下载——权重、tokenizer、config、pooling 配置。
 
-`embedding.auto_download: true` 让节点启动时自动补齐缺失模型。后台模型卡片上一键下载，并带逐文件进度条。
+`embedding.auto_download: true` 让节点启动时自动补齐缺失模型。后台在「向量模型 → 配置」里选好模型、勾选「缺失时自动下载」即可，页面会显示逐文件进度条。
 
 #### 线程
 
 `embedding.threads`（0 = `GOMAXPROCS`）。矩阵乘按行或按输出维度切分，attention 按 head 切分。32 核机器上 8 线程通常是甜点，再高会卡在内存带宽上。
+
+### 量化
+
+`quantize: auto`（默认）让本地权重以 **int8** 常驻，内存约为 fp32 的 1/4。顺序是：
+
+1. 模型仓库自带量化权重（`model.int8.safetensors` 与配套 `.scale` 张量）时，先套用；
+2. 剩下的在节点加载时本地量化——对称量化，**每 64 个元素一块**（每块 `scale = max|x| / 127`），768 维模型的余弦误差也在 0.02% 以内。
+
+只有元素数超过 1.6 万的二维矩阵会被量化；词向量与 whitening 矩阵保持 fp32——它们是按行直读，不走矩阵乘内核。
+
+推理时每层在矩阵乘之前还原到一个复用缓冲，稳态内存是「一层 + int8 权重」，额外开销只有这次还原，实测 **延迟 +8–20%**：
+
+| 模型 | 维度 | fp32 | int8 | cos(fp32, int8) |
+|---|---|---|---|---|
+| awaembdding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
+| bge-small-zh-v1.5 | 512 | 42.4 ms | 48.8 ms | 0.99981 |
+| bge-base-zh-v1.5 | 768 | 233 ms | 262 ms | 0.99987 |
+| m3e-small | 512 | 42.9 ms | 49.9 ms | 0.99993 |
+
+`quantize: off` 保持 fp32：编码最快、内存 4 倍。维度不会变，但不同设置的向量在边际上不可直接比较，切换后建议重新补齐。
 
 ### OpenAI 兼容（`provider: openai`）
 

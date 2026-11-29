@@ -164,6 +164,8 @@ type LocalProvider struct {
 	tok     *Tokenizer
 	enc     encoder
 
+	quant string
+
 	mu      sync.RWMutex
 	cache   map[string][]float32
 	hits    int64
@@ -171,17 +173,17 @@ type LocalProvider struct {
 	lastUse time.Time
 }
 
-func LoadLocal(dir string, spec *ModelSpec, threads int) (*LocalProvider, error) {
+func LoadLocal(dir string, spec *ModelSpec, threads int, quantize string) (*LocalProvider, error) {
 	tok, err := LoadTokenizer(dir + "/tokenizer.json")
 	if err != nil {
 		return nil, fmt.Errorf("加载分词器: %w", err)
 	}
-	enc, err := newEncoder(dir, spec, threads)
+	enc, quant, err := newEncoder(dir, spec, threads, quantize)
 	if err != nil {
 		return nil, fmt.Errorf("加载模型: %w", err)
 	}
 	return &LocalProvider{
-		spec: spec, dir: dir, threads: threads, tok: tok, enc: enc,
+		spec: spec, dir: dir, threads: threads, tok: tok, enc: enc, quant: quant,
 		cache: map[string][]float32{}, lastUse: time.Now(),
 	}, nil
 }
@@ -198,7 +200,7 @@ func (p *LocalProvider) Info() Status {
 	p.mu.RUnlock()
 	return Status{
 		State: "ready", Provider: "local", Model: p.spec.ID, ModelName: p.spec.Name,
-		Dim: p.enc.Dim(), Pooling: p.enc.Pooling(), Threads: p.threads, Dir: p.dir,
+		Dim: p.enc.Dim(), Pooling: p.enc.Pooling(), Quant: p.quant, Threads: p.threads, Dir: p.dir,
 		Ready: true, CacheHit: hits, CacheMiss: misses,
 		LoadedAt: time.Now().Format(time.RFC3339),
 	}

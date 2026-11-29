@@ -64,7 +64,11 @@ type RegisterReq struct {
 	Config   string  `json:"config"`
 	Version  string  `json:"version"`
 	Token    string  `json:"token"`
-	IP       string  `json:"-"`
+	// ShardDocs 本节点单分片期望承载的文档数（节点独立配置优先，否则全局）
+	ShardDocs int `json:"shard_docs,omitempty"`
+	// DomainDocs 本节点各域名的文档量，仅上报超过容量一半的域名；主节点据此拆片
+	DomainDocs map[string]int `json:"domain_docs,omitempty"`
+	IP         string         `json:"-"`
 }
 
 type EnrollResp struct {
@@ -1228,10 +1232,11 @@ func (a *Agent) Register(ctx context.Context, docCount int64, cfgStr string) err
 	})
 }
 
-func (a *Agent) Heartbeat(ctx context.Context, docCount int64, cfgStr string) (HeartbeatResp, error) {
+func (a *Agent) Heartbeat(ctx context.Context, docCount int64, cfgStr string, domainDocs map[string]int) (HeartbeatResp, error) {
 	var out HeartbeatResp
 	err := a.postWithResp(ctx, "/internal/heartbeat", RegisterReq{
 		NodeID: a.nodeID, DocCount: docCount, Config: cfgStr, Version: a.cfg.Cluster.Version,
+		ShardDocs: a.cfg.Cluster.ShardDocsPerNode, DomainDocs: domainDocs,
 	}, &out)
 	return out, err
 }

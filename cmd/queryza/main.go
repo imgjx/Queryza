@@ -187,6 +187,7 @@ func main() {
 			defer t.Stop()
 			prefer := time.NewTicker(60 * time.Second)
 			defer prefer.Stop()
+			tick := 0
 			for {
 				select {
 				case <-ctx.Done():
@@ -196,11 +197,17 @@ func main() {
 					agent.ResetPreference()
 					report()
 				case <-t.C:
+					tick++
 					if err := agent.SyncOwned(ctx); err != nil {
 						log.Printf("同步归属失败: %v", err)
 					}
 					dc := countOwned(db, cfg.Cluster.NodeID)
-					resp, herr := agent.Heartbeat(ctx, dc, selfCfg())
+					// 每 6 次心跳（约 1 分钟）统计一次各域名文档量，超容量由主节点拆片
+					var domainDocs map[string]int
+					if tick%6 == 0 {
+						domainDocs = domainDocCounts(db, cfg.Cluster.ShardDocsPerNode/2)
+					}
+					resp, herr := agent.Heartbeat(ctx, dc, selfCfg(), domainDocs)
 					if herr != nil {
 						log.Printf("心跳失败: %v", herr)
 					} else {
@@ -414,6 +421,30 @@ func normalizePath(p string) string {
 // countOwned 统计本节点已入库文档数。
 // 节点库里的文档就是本节点自己抓的，不需要按 domain_replicas 过滤
 // （节点库根本没有分配表，JOIN 会一直返回 0）。
+// domainDocCounts 返回本库中超过阈值的域名文档量（最多 50 个），用于分片压力上报。
+func domainDocCounts(db *store.DB, min int) map[string]int {
+	if min < 500 {
+		min = 500
+	}
+	rows, err := db.Query(`SELECT domain, COUNT(*) c FROM documents GROUP BY domain HAVING c > ? ORDER BY c DESC LIMIT 50`, min)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var d string
+		var c int
+		if rows.Scan(&d, &c) == nil && d != "" {
+			out[d] = c
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func countOwned(db *store.DB, _ string) int64 {
 	var n int64
 	db.QueryRow(`SELECT COUNT(*) FROM documents`).Scan(&n)

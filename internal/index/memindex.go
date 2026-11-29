@@ -37,9 +37,9 @@ type MemIndex struct {
 	sumDL    int64
 	maxDocs  int
 
-	ready   bool   // 已完成首次加载
-	enabled bool   // 未超限、可用
-	loading bool   //
+	ready   bool // 已完成首次加载
+	enabled bool // 未超限、可用
+	loading bool //
 	built   time.Time
 
 	// 加载期间写入的文档先挂在 pending，加载完成后补进去，避免检索漏数据
@@ -219,6 +219,20 @@ func (m *MemIndex) apply(id int64, meta *DocMeta, tokens []string) {
 	m.n = len(m.docs)
 	for t, c := range tf {
 		m.postings[t] = append(m.postings[t], Posting{DocID: id, TF: int32(c)})
+	}
+}
+
+// SetSiteWeight 批量更新内存里的站点权重（后台/API 调整权重后调用）。
+func (m *MemIndex) SetSiteWeight(ids []int64, w float32) {
+	if m == nil || len(ids) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range ids {
+		if meta, ok := m.docs[id]; ok && meta != nil {
+			meta.Site = w
+		}
 	}
 }
 

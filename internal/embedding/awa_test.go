@@ -48,7 +48,7 @@ func TestAwaTokenizer(t *testing.T) {
 func TestAwaEncode(t *testing.T) {
 	r := loadRef(t)
 	spec := ResolveModel("awaembdding-v1-flash")
-	enc, err := newEncoder("/workspace/queryza/data/models/awaembdding-v1-flash", spec, 4)
+	enc, _, err := newEncoder("/workspace/queryza/data/models/awaembdding-v1-flash", spec, 4, "off")
 	if err != nil {
 		t.Fatal(err)
 	}

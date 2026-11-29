@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -293,6 +294,12 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
+	// 节点上报的域名文档量：超过单分片容量就拆片，下次同步归属后新任务按新分片落位
+	if len(req.DomainDocs) > 0 {
+		if n := s.master.ReportShardPressure(req.ShardDocs, req.DomainDocs); n > 0 {
+			log.Printf("按节点 %s 上报调整了 %d 个域名的分片", id, n)
+		}
+	}
 	// 节点独立配置与全局向量配置以主节点为准，随心跳下发
 	ov := s.nodeOverrides()[id]
 	global := s.cfg.GlobalEmbedding()
@@ -359,6 +366,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handlePublicSearch(w, r)
 	case p == "/api/v1/suggest":
 		s.handleSuggest(w, r)
+	case strings.HasPrefix(p, "/api/v1/manage/"):
+		s.routeManage(w, r, strings.TrimPrefix(p, "/api/v1/manage/"))
 	case strings.HasPrefix(p, "/api/v1/admin/"):
 		if !s.checkAdmin(r) {
 			writeErr(w, http.StatusUnauthorized, "未登录或登录已过期")

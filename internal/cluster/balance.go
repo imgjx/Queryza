@@ -153,6 +153,39 @@ func (m *Master) EnsureAutoShards(perNode int) int {
 	return changed
 }
 
+// ReportShardPressure 处理节点上报的域名文档量：超过单分片容量就加大分片数。
+// capDocs 由上报节点给出（它可能单独配置了容量），0 表示用全局默认。
+// 返回本次调整过的域名数。
+func (m *Master) ReportShardPressure(capDocs int, docs map[string]int) int {
+	if capDocs <= 0 {
+		capDocs = m.cfg.Cluster.ShardDocsPerNode
+	}
+	if capDocs < 500 {
+		capDocs = 500
+	}
+	if capDocs > 2000000 {
+		capDocs = 2000000
+	}
+	changed := 0
+	for domain, n := range docs {
+		if domain == "" || n <= capDocs {
+			continue
+		}
+		want := (n + capDocs - 1) / capDocs
+		if want > 16 {
+			want = 16
+		}
+		if want <= m.ShardsOf(domain) {
+			continue
+		}
+		if err := m.SetShards(domain, want); err == nil {
+			log.Printf("节点上报：%s 有 %d 篇、单片上限 %d，分片数调整为 %d", domain, n, capDocs, want)
+			changed++
+		}
+	}
+	return changed
+}
+
 // ---------- 分配 ----------
 
 // AssignDomain 兼容旧调用：等价于 shard 0 的主副本。

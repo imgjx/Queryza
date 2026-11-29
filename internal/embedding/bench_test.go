@@ -6,7 +6,7 @@ import (
 
 func benchModel(b *testing.B, id, dir string) {
 	spec := ResolveModel(id)
-	enc, err := newEncoder(dir, spec, 8)
+	enc, _, err := newEncoder(dir, spec, 8, "off")
 	if err != nil {
 		b.Fatal(err)
 	}

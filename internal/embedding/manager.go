@@ -195,8 +195,9 @@ func (m *Manager) loadLocal(ctx context.Context, gen int, cfg config.EmbeddingCo
 		s.Message = "正在加载模型"
 		s.Progress = 100
 		s.Dir = dir
+		s.Quant = cfg.Quantize
 	})
-	p, err := LoadLocal(dir, spec, cfg.Threads)
+	p, err := LoadLocal(dir, spec, cfg.Threads, cfg.Quantize)
 	if err != nil {
 		m.setStatus(func(s *Status) {
 			s.State = "error"
@@ -219,6 +220,7 @@ func (m *Manager) loadLocal(ctx context.Context, gen int, cfg config.EmbeddingCo
 	m.status.ModelName = spec.Name
 	m.status.Dim = p.Dim()
 	m.status.Pooling = p.Info().Pooling
+	m.status.Quant = p.Info().Quant
 	m.status.Threads = p.Info().Threads
 	m.status.Dir = dir
 	m.status.Endpoint = cfg.Endpoint
