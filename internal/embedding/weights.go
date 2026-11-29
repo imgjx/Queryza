@@ -30,15 +30,22 @@ type Tensor struct {
 // Block==0 表示按行量化（模型自带的量化权重用这种）。
 type QTensor struct {
 	Shape []int
-	Data  []int8
+	Data  []int8 // int4 时为打包字节：低 4 位是偶数下标，高 4 位是奇数下标
 	Scale []float32
 	Block int
+	// Bits 是量化位宽：8（默认）或 4。0 兼容旧数据，按 8 处理。
+	Bits int
 }
 
 // qBlock 是量化分块大小，32 的倍数便于反量化时展开。
 const qBlock = 64
 
+// qBlock4 是 4bit 的分块大小：位宽只有 15 级，块要更小才能压住误差。
+const qBlock4 = 16
+
 func qBlocks(cols int) int { return (cols + qBlock - 1) / qBlock }
+
+func qBlocksN(cols, block int) int { return (cols + block - 1) / block }
 
 // quantSkip 标记不能量化的张量：词向量按 id 直接查表，whitening 矩阵也按行直读，
 // 量化后需要额外反量化，收益不如保持 float32。
@@ -52,9 +59,12 @@ func quantSkip(name string) bool {
 	return false
 }
 
-// Quantize 就地做 int8 量化，返回量化了多少个张量。
+// Quantize 就地量化，bits 支持 8 或 4，返回量化了多少个张量。
 // 阈值 16384 个元素：太小的矩阵量化收益抵不过反量化的开销。
-func (w *Weights) Quantize() int {
+func (w *Weights) Quantize(bits int) int {
+	if bits != 4 {
+		bits = 8
+	}
 	n := 0
 	for name, t := range w.Tensors {
 		if t.Q != nil || len(t.Shape) != 2 || len(t.Data) == 0 || quantSkip(name) {
@@ -64,7 +74,11 @@ func (w *Weights) Quantize() int {
 		if rows <= 0 || cols <= 0 || rows*cols != len(t.Data) || rows*cols < 16384 {
 			continue
 		}
-		t.Q = quantizeRows(t.Data, rows, cols)
+		if bits == 4 {
+			t.Q = quantizeRows4(t.Data, rows, cols)
+		} else {
+			t.Q = quantizeRows(t.Data, rows, cols)
+		}
 		t.Data = nil
 		n++
 	}
@@ -74,7 +88,7 @@ func (w *Weights) Quantize() int {
 func quantizeRows(data []float32, rows, cols int) *QTensor {
 	nb := qBlocks(cols)
 	q := &QTensor{Shape: []int{rows, cols}, Data: make([]int8, len(data)),
-		Scale: make([]float32, rows*nb), Block: qBlock}
+		Scale: make([]float32, rows*nb), Block: qBlock, Bits: 8}
 	for r := 0; r < rows; r++ {
 		row := data[r*cols : (r+1)*cols]
 		out := q.Data[r*cols : (r+1)*cols]
@@ -115,6 +129,60 @@ func quantizeRows(data []float32, rows, cols int) *QTensor {
 	return q
 }
 
+// quantizeRows4 做 4bit 分组量化：每 32 个元素一块，块内对称量化到 [-7,7]，
+// 两个值打包进一个字节。常驻内存只有 fp32 的 1/8，适合内存紧张的边缘设备。
+func quantizeRows4(data []float32, rows, cols int) *QTensor {
+	block := qBlock4
+	nb := qBlocksN(cols, block)
+	half := (cols + 1) / 2
+	q := &QTensor{Shape: []int{rows, cols}, Data: make([]int8, rows*half),
+		Scale: make([]float32, rows*nb), Block: block, Bits: 4}
+	for r := 0; r < rows; r++ {
+		row := data[r*cols : (r+1)*cols]
+		out := q.Data[r*half : (r+1)*half]
+		for b := 0; b < nb; b++ {
+			lo := b * block
+			hi := lo + block
+			if hi > cols {
+				hi = cols
+			}
+			seg := row[lo:hi]
+			var maxAbs float32
+			for _, v := range seg {
+				if v < 0 {
+					v = -v
+				}
+				if v > maxAbs {
+					maxAbs = v
+				}
+			}
+			if maxAbs == 0 {
+				q.Scale[r*nb+b] = 1
+				continue
+			}
+			scale := maxAbs / 7
+			q.Scale[r*nb+b] = scale
+			inv := 1 / scale
+			for i, v := range seg {
+				x := math.Round(float64(v * inv))
+				if x > 7 {
+					x = 7
+				} else if x < -7 {
+					x = -7
+				}
+				nib := byte(int8(x) + 8) // 0..15，8 表示 0
+				gi := lo + i            // 全局列下标：块起点是 64 的倍数，直接映射到打包字节
+				if gi%2 == 0 {
+					out[gi/2] = int8(nib)
+				} else {
+					out[gi/2] = int8(byte(out[gi/2]) | (nib << 4))
+				}
+			}
+		}
+	}
+	return q
+}
+
 // ApplyQuantOverlay 用模型自带的量化权重覆盖同名张量。
 // 约定：`<name>` 为 I8（int8），`<name>.scale` 为 F32（每行一个 scale）。
 // 返回成功套用的张量数；文件缺失或格式不符时静默返回 0，由本地量化兜底。
@@ -140,7 +208,7 @@ func (w *Weights) ApplyQuantOverlay(dir, file string) int {
 			continue
 		}
 		t.Q = &QTensor{Shape: append([]int{}, q.Shape...), Data: q.Q.Data,
-			Scale: append([]float32{}, sc.Data[:q.Shape[0]]...), Block: 0}
+			Scale: append([]float32{}, sc.Data[:q.Shape[0]]...), Block: 0, Bits: 8}
 		t.Data = nil
 		n++
 	}

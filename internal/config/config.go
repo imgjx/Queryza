@@ -147,7 +147,8 @@ type EmbeddingConfig struct {
 	BatchSize int `yaml:"batch_size" json:"batch_size"`
 	// QueryPrefix 覆盖模型自带的查询指令前缀
 	QueryPrefix string `yaml:"query_prefix" json:"query_prefix"`
-	// Quantize 本地模型量化：auto（模型自带量化权重优先，否则本机 int8 量化）| off
+	// Quantize 本地模型量化档位：int8（默认，模型自带 int8 权重优先）| int4 | off(fp32)。
+	// 只在节点独立配置里生效：量化是部署期行为，跟机器内存与模型文件绑定。
 	Quantize string `yaml:"quantize" json:"quantize"`
 }
 
@@ -162,7 +163,8 @@ type NodeEmbedding struct {
 	Dim          *int    `yaml:"dim" json:"dim,omitempty"`
 	Threads      *int    `yaml:"threads" json:"threads,omitempty"`
 	AutoDownload *bool   `yaml:"auto_download" json:"auto_download,omitempty"`
-	Quantize     *string `yaml:"quantize" json:"quantize,omitempty"`
+	// Quantize 本地部署的量化档位：int8（默认）| int4 | off
+	Quantize *string `yaml:"quantize" json:"quantize,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -172,6 +174,8 @@ type LimitsConfig struct {
 	CrawlQueueMax    int `yaml:"crawl_queue_max" json:"crawl_queue_max"`
 	// MaxMemDocs 内存倒排索引的文档上限；超过则检索回落 SQL
 	MaxMemDocs int `yaml:"max_mem_docs" json:"max_mem_docs"`
+	// MaxVectors HNSW 向量索引的向量条数上限（另受 768MB 内存上限约束）
+	MaxVectors int `yaml:"max_vectors" json:"max_vectors"`
 }
 
 // NodeOverride 节点级覆盖：只写需要覆盖的字段。
@@ -229,7 +233,7 @@ func defaults() *Config {
 			Model: "text-embedding-3-small", Dim: 1536, Timeout: 20,
 			ModelsDir: "data/models", Endpoint: "auto", AutoDownload: true, AutoBackfill: true, BatchSize: 8,
 		},
-		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, CrawlQueueMax: 500000, MaxMemDocs: 200000},
+		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, CrawlQueueMax: 500000, MaxMemDocs: 200000, MaxVectors: 100000},
 		Nodes:  map[string]NodeOverride{},
 	}
 }

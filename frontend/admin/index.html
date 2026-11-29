@@ -184,6 +184,19 @@ tbody tr:last-child td{border-bottom:none}
 .keybox{background:#0f172a;color:#a5b4fc;padding:13px 15px;border-radius:10px;font-family:ui-monospace,monospace;
   font-size:13px;word-break:break-all;margin:12px 0}
 .pager{display:flex;gap:8px;justify-content:flex-end;padding:14px 18px;align-items:center;font-size:12.5px;color:var(--muted)}
+/* API 文档 */
+.doc-note{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:12.5px;margin:6px 0;line-height:1.7}
+.doc-note .mono{background:#f1f5f9;padding:2px 6px;border-radius:5px;font-size:11.5px}
+.doc-table{width:100%;border-collapse:collapse;margin:14px 0 4px;font-size:12.5px}
+.doc-table th{text-align:left;color:var(--muted);font-weight:600;font-size:11.5px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.doc-table td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+.doc-item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-top:14px}
+.doc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.doc-path{font-size:13px;font-weight:600}
+.doc-desc{font-size:12.5px;margin:8px 0 4px}
+.doc-params{width:100%;border-collapse:collapse;font-size:12px;margin:8px 0}
+.doc-params td{padding:5px 8px;border-bottom:1px dashed var(--line)}
+.doc-params td:first-child{width:130px}
 @media(max-width:980px){
   .sidebar{transform:translateX(-100%);transition:.25s}
   .sidebar.open{transform:none}
@@ -779,6 +792,33 @@ tbody tr:last-child td{border-bottom:none}
             </div>
           </div>
 
+          <div class="panel" style="margin-top:16px">
+            <div class="panel-head"><h3>{{ isEN() ? 'Vector index' : '向量索引' }}</h3>
+              <span class="sub">{{ isEN() ? 'HNSW graph (hnswlib, C++), replaces full-table cosine scan' : 'HNSW 图索引（C++ hnswlib），替代全表余弦扫描' }}</span></div>
+            <div class="panel-body">
+              <div class="row" style="gap:28px;flex-wrap:wrap;font-size:13px">
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'State' : '状态' }}</div>
+                  <span class="badge" :class="vecIndex.state==='ready'?'ok':(vecIndex.state==='error'?'err':'warn')">
+                    {{ vecIndex.state==='ready' ? (isEN()?'ready':'就绪') : (vecIndex.state==='building' ? (isEN()?'building':'构建中') : (vecIndex.state==='error' ? (isEN()?'error':'异常') : (isEN()?'idle':'待建'))) }}
+                  </span></div>
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'Vectors' : '向量数' }}</div>
+                  <b class="mono">{{ fmt(vecIndex.vectors) }}</b><span class="muted" style="font-size:11.5px"> / {{ fmt(vecIndex.max) }}</span></div>
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'Dimension' : '维度' }}</div>
+                  <b class="mono">{{ vecIndex.dim || '—' }}</b></div>
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'Avg query' : '平均查询' }}</div>
+                  <b class="mono">{{ vecIndex.avg_ms ? Number(vecIndex.avg_ms).toFixed(2)+' ms' : '—' }}</b></div>
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'Queries' : '查询次数' }}</div>
+                  <b class="mono">{{ fmt(vecIndex.queries) }}</b></div>
+                <div><div class="muted" style="font-size:11.5px">{{ isEN() ? 'Build time' : '构建耗时' }}</div>
+                  <b class="mono">{{ vecIndex.build_ms ? fmt(vecIndex.build_ms)+' ms' : '—' }}</b></div>
+              </div>
+              <p class="muted" style="font-size:12px;margin:12px 0 0">
+                {{ isEN() ? 'Index is built in the background after the embedding model is ready. Until then search falls back to full-table scan; a dimension change triggers a rebuild automatically.'
+                        : '模型就绪后自动在后台建图；建好之前检索自动回退全表扫描；模型维度变化时自动重建。' }}
+              </p>
+            </div>
+          </div>
+
           <div class="panel" style="margin-top:16px" v-if="embeddingData.status.state==='downloading'||embeddingData.status.state==='loading'">
             <div class="panel-head"><h3>本节点模型准备进度</h3><span class="sub">{{ embeddingData.status.message || '正在准备模型' }}</span></div>
             <div class="panel-body">
@@ -881,7 +921,8 @@ tbody tr:last-child td{border-bottom:none}
               </div>
             </div>
 
-            <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>向量模型（全局 / 共用）</h3><span class="sub">默认继承给所有节点；本地模型请在「节点 → 独立配置」里单独设置</span></div>
+            <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>{{ isEN() ? 'Embedding (shared · OpenAI-compatible only)' : '向量模型（共用 · 仅 OpenAI 兼容）' }}</h3>
+              <span class="sub">{{ isEN() ? 'Inherited by all nodes; local models and quantization live in per-node settings' : '默认继承给所有节点；本地部署与量化档位只能写在「节点 → 独立配置」' }}</span></div>
               <div class="panel-body">
                 <label class="row" style="font-size:13px;margin-bottom:12px"><input type="checkbox" v-model="config.embedding.enabled"> 启用向量检索（关键词 + 向量混合）</label>
                 <div class="row">
@@ -901,8 +942,9 @@ tbody tr:last-child td{border-bottom:none}
                     <input class="input" type="number" v-model.number="config.embedding.batch_size"></div>
                 </div>
                 <p class="muted" style="font-size:12px;margin:2px 0 0">
-                  共用配置推荐 OpenAI 兼容服务（多节点可复用）；本地部署模型必须到各节点的「独立配置」里选择，模型文件与线程数按节点生效。
-                  当前生效：<b>{{ (embeddingData.status&&embeddingData.status.model) || '—' }}</b>
+                  {{ isEN() ? 'The shared config accepts OpenAI-compatible endpoints only (one credential reused by all nodes). Local model files, thread count and quantization are machine-bound, so they must be set in each node\'s own settings. Active now:'
+                           : '共用配置只能填 OpenAI 兼容服务（多节点复用同一份接口凭证）；本地部署的模型文件、线程数与量化档位跟机器绑定，必须到各节点的「独立配置」里选择。当前生效：' }}
+                  <b>{{ (embeddingData.status&&embeddingData.status.model) || '—' }}</b>
                 </p>
               </div>
             </div>
@@ -939,14 +981,55 @@ tbody tr:last-child td{border-bottom:none}
               </tbody>
             </table>
           </div>
-          <div class="panel" style="margin-top:16px"><div class="panel-head"><h3>调用示例</h3><span class="sub">检索只需 search 权限；下面三个接口按权限单独授权</span></div><div class="panel-body">
-            <div class="keybox">curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/search?q=搜索引擎&top_k=10"</div>
-            <div class="keybox" style="margin-top:8px">curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
-  -d '{"domain":"example.com","weight":1.5}' http://127.0.0.1:8080/api/v1/manage/weight/domain</div>
-            <div class="keybox" style="margin-top:8px">curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
-  -d '{"urls":["https://example.com/post/1"]}' http://127.0.0.1:8080/api/v1/manage/crawl</div>
-            <div class="keybox" style="margin-top:8px">curl -H "X-API-Key: qz_xxx" http://127.0.0.1:8080/api/v1/manage/whoami</div>
-          </div></div>
+          <div class="panel" style="margin-top:16px">
+            <div class="panel-head"><h3>{{ isEN() ? 'API reference' : 'API 文档' }}</h3>
+              <span class="sub">{{ isEN() ? 'Send X-API-Key on every request; response is JSON' : '所有请求带 X-API-Key，返回 JSON' }}</span></div>
+            <div class="panel-body">
+              <div class="doc-note">
+                <b>{{ isEN() ? 'Authentication' : '认证方式' }}</b>
+                <span class="mono">X-API-Key: qz_xxx</span>
+                <span class="muted">{{ isEN() ? 'or' : '或' }}</span>
+                <span class="mono">Authorization: Bearer qz_xxx</span>
+              </div>
+              <table class="doc-table">
+                <thead><tr>
+                  <th>{{ isEN() ? 'Endpoint' : '接口' }}</th><th>{{ isEN() ? 'Scope' : '所需权限' }}</th>
+                  <th>{{ isEN() ? 'Purpose' : '用途' }}</th>
+                </tr></thead>
+                <tbody>
+                  <tr v-for="d in apiDocs" :key="d.path">
+                    <td><span class="badge gray">{{ d.method }}</span> <span class="mono">{{ d.path }}</span></td>
+                    <td><span class="badge" :class="d.scope==='search'?'ok':'warn'">{{ scopeText(d.scope) }}</span></td>
+                    <td class="muted">{{ isEN() ? d.en.desc : d.zh.desc }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="doc-item" v-for="d in apiDocs" :key="'doc-'+d.path">
+                <div class="doc-head">
+                  <span class="badge gray">{{ d.method }}</span>
+                  <span class="mono doc-path">{{ d.path }}</span>
+                  <span class="badge" :class="d.scope==='search'?'ok':'warn'">{{ scopeText(d.scope) }}</span>
+                </div>
+                <p class="muted doc-desc">{{ isEN() ? d.en.desc : d.zh.desc }}</p>
+                <table class="doc-params" v-if="d.params.length">
+                  <tr v-for="p in d.params" :key="p[0]">
+                    <td class="mono">{{ p[0] }}</td><td class="mono muted">{{ p[1] }}</td>
+                    <td>{{ isEN() ? p[3] : p[2] }}</td>
+                  </tr>
+                </table>
+                <div class="keybox">{{ d.curl }}</div>
+              </div>
+              <div class="doc-note" style="margin-top:14px">
+                <b>{{ isEN() ? 'Status codes' : '返回码' }}</b>
+                <span class="muted">200 OK · 400 {{ isEN() ? 'bad request' : '参数错误' }} · 401 {{ isEN() ? 'invalid key' : '密钥无效' }} ·
+                  403 {{ isEN() ? 'scope not granted' : '权限不足' }} · 429 {{ isEN() ? 'rate or quota exceeded' : '超出 QPS / 日配额' }}</span>
+              </div>
+              <div class="doc-note">
+                <b>{{ isEN() ? 'Quota' : '配额' }}</b>
+                <span class="muted">{{ isEN() ? 'Each key has its own QPS, daily quota and result cap; adjust them in the key list above.' : '每个密钥有独立的 QPS、日配额与结果上限，可在上方列表查看与调整。' }}</span>
+              </div>
+            </div>
+          </div>
         </section>
 
       </main>
@@ -998,9 +1081,9 @@ tbody tr:last-child td{border-bottom:none}
         <span class="badge" :class="embStateClass(nodeCfgStatus.state)">{{ embStateText(nodeCfgStatus.state) }}</span>
       </div>
       <p class="muted" style="font-size:12px;margin:9px 0 0" v-if="nodeCfgForm.embMode==='inherit'">
-        共用主配置：{{ nodeCfgEmbGlobal.provider==='local' ? '本地' : 'OpenAI 兼容' }} · {{ nodeCfgEmbGlobal.model || '—' }}
+        共用主配置：OpenAI 兼容 · {{ nodeCfgEmbGlobal.model || '—' }}
         <span v-if="nodeCfgEmbGlobal.base_url" class="mono"> · {{ nodeCfgEmbGlobal.base_url }}</span>。
-        本地部署请切到「本节点独立」，模型文件与线程数按节点单独设置。
+        系统配置只能配 OpenAI 兼容服务；本地部署与量化档位请切到「本节点独立」，按节点设置。
       </p>
       <template v-else>
         <div class="row" style="margin-top:10px">
@@ -1021,14 +1104,15 @@ tbody tr:last-child td{border-bottom:none}
                 </option>
               </select>
             </div>
-            <div class="field" style="width:160px"><label>量化</label>
+            <div class="field" style="width:180px"><label>{{ isEN() ? 'Quantization' : '量化精度' }}</label>
               <select class="input" v-model="nodeCfgForm.embQuantize">
-                <option value="auto">int8 量化</option>
-                <option value="off">不量化（fp32）</option>
+                <option v-for="q in quantModes" :key="q.id" :value="q.id">{{ quantName(q.id) }}</option>
               </select>
             </div>
           </div>
-          <p class="muted" style="font-size:11.5px;margin:2px 0 6px">int8 量化后权重常驻内存约为 fp32 的 1/4，编码延迟略增；模型自带量化权重时优先使用，否则在本节点量化。量化不影响向量维度，但切换后旧向量建议重新补齐。</p>
+          <p class="muted" style="font-size:11.5px;margin:2px 0 6px">{{ quantDesc(nodeCfgForm.embQuantize) }}
+            {{ isEN() ? 'Quantization is applied at deploy time: weights shipped with the model are preferred when the tier matches, otherwise the node converts locally. Dimensions stay unchanged; re-backfill after switching tiers.'
+                     : '量化在节点部署时生效：模型自带同档位权重时优先使用，否则在本机转换；不改变向量维度，但切换档位后建议重新补齐历史向量。' }}</p>
           <div class="row" style="margin-top:4px">
             <label class="row" style="font-size:12.5px"><input type="checkbox" v-model="nodeCfgForm.embAutoDownload"> 缺失时自动下载模型</label>
             <span class="muted" style="font-size:11.5px;margin-left:auto">{{ nodeCfgModelReady ? '本节点已下载' : '本节点未下载' }}</span>
@@ -1773,7 +1857,7 @@ createApp({
       mode:'', proxy_group:'', headersText:'',
       embMode:'inherit', embProvider:'local', embModel:'awaembdding-v1-flash', embThreads:null,
       embBaseUrl:'', embApiKey:'', embDim:null, embAutoDownload:true,
-      shard_docs:null, embQuantize:'auto'});
+      shard_docs:null, embQuantize:'int8'});
     const rules = ref([]);
     const ruleQuery = ref('');
     const assignments = ref([]);
@@ -1795,6 +1879,56 @@ createApp({
     const createdKey = ref('');
     const newKey = reactive({name:'', qps_limit:10, daily_quota:10000, result_max:50, scopes:['search']});
     const scopeOptions = ['search','doc:weight','domain:weight','crawl:submit'];
+    // API 文档：路径、所需权限、参数与示例集中在这里，中英文各一份
+    const apiBase = location.origin;
+    const apiDocs = [
+      {method:'GET', path:'/api/v1/search', scope:'search',
+       zh:{desc:'关键词 + 向量混合检索，支持分页；只返回本节点负责的域名。'},
+       en:{desc:'Hybrid keyword + vector search with pagination, limited to domains owned by this node.'},
+       params:[
+         ['q','string','查询词，必填','Query text, required'],
+         ['top_k / size','int','每页条数，默认 10，上限 50','Page size, default 10, max 50'],
+         ['page','int','页码，从 1 开始','Page number, starts at 1'],
+         ['offset','int','跳过条数，与 page 二选一','Skip count; alternative to page'],
+       ],
+       curl:'curl -H "X-API-Key: qz_xxx" "'+apiBase+'/api/v1/search?q=搜索引擎&top_k=10&page=1"'},
+      {method:'GET', path:'/api/v1/suggest', scope:'search',
+       zh:{desc:'搜索联想词：优先历史真实查询，再用词项前缀兜底。'},
+       en:{desc:'Query suggestions from real query history, with term-prefix fallback.'},
+       params:[['q','string','前缀，必填','Prefix, required']],
+       curl:'curl -H "X-API-Key: qz_xxx" "'+apiBase+'/api/v1/suggest?q=搜索"'},
+      {method:'GET', path:'/api/v1/manage/whoami', scope:'search',
+       zh:{desc:'查看当前密钥的身份、已授权限、配额与今日用量，适合做连通性自检。'},
+       en:{desc:'Inspect the current key: id, scopes, quota and today usage. Useful as a health check.'},
+       params:[],
+       curl:'curl -H "X-API-Key: qz_xxx" '+apiBase+'/api/v1/manage/whoami'},
+      {method:'POST', path:'/api/v1/manage/weight/doc', scope:'doc:weight',
+       zh:{desc:'调单个页面的权重（0.1~5），立即影响排序，无需重新抓取。'},
+       en:{desc:'Adjust one page weight (0.1-5). Ranking changes immediately, no re-crawl needed.'},
+       params:[
+         ['id','int','文档 ID，与 url 二选一','Document id; alternative to url'],
+         ['url','string','页面地址，与 id 二选一','Page URL; alternative to id'],
+         ['weight','float','权重，0.1~5，超出会被截断','Weight, 0.1-5, clamped'],
+       ],
+       curl:'curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \\\n  -d \'{"url":"https://example.com/post/1","weight":1.5}\' '+apiBase+'/api/v1/manage/weight/doc'},
+      {method:'POST', path:'/api/v1/manage/weight/domain', scope:'domain:weight',
+       zh:{desc:'调整整个站点的权重，批量更新该域名下全部文档。'},
+       en:{desc:'Adjust a whole site weight; updates every document under the domain.'},
+       params:[
+         ['domain','string','域名，如 example.com，必填','Domain such as example.com, required'],
+         ['weight','float','权重，0.1~5','Weight, 0.1-5'],
+       ],
+       curl:'curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \\\n  -d \'{"domain":"example.com","weight":1.5}\' '+apiBase+'/api/v1/manage/weight/domain'},
+      {method:'POST', path:'/api/v1/manage/crawl', scope:'crawl:submit',
+       zh:{desc:'手动提交抓取任务：只入队，由归属节点按分片规则抓取；单次最多 500 条。'},
+       en:{desc:'Submit URLs for crawling. They are queued only; the owning node fetches them by shard. Max 500 per call.'},
+       params:[
+         ['urls','string[]','URL 列表，仅接受 http/https','URL list, http/https only'],
+         ['url','string','单条 URL，与 urls 等价','Single URL; same as urls'],
+         ['priority','int','1~100，默认 80，越大越先抓','1-100, default 80, higher runs first'],
+       ],
+       curl:'curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \\\n  -d \'{"urls":["https://example.com/post/1"],"priority":80}\' '+apiBase+'/api/v1/manage/crawl'},
+    ];
     const newSeed = reactive({url:'', name:'', category:'', weight:1, depth:2, enqueue:true});
     const lang = ref(localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en'));
     function setLang(l){
@@ -1809,6 +1943,26 @@ createApp({
     const embBusyBackfill = ref(false);
     const embBusy = reactive({});
     const nodeCfgModels = ref([]);
+    // 量化档位：部署期选择，默认 int8；int4 面向内存受限，off 面向精度优先
+    const quantModes = [
+      {id:'int8', zh:'int8 分块量化（默认）', en:'int8 block (default)',
+       zhDesc:'权重约为 fp32 的 1/4，余弦偏差小于 0.001，适合绝大多数场景。',
+       enDesc:'~1/4 of fp32 size, cosine drift < 0.001. Fits most deployments.'},
+      {id:'int4', zh:'int4 分组量化', en:'int4 group',
+       zhDesc:'权重约为 fp32 的 1/5，内存优先，余弦偏差约 0.03，适合小内存节点。',
+       enDesc:'~1/5 of fp32 size, memory-first, cosine drift around 0.03.'},
+      {id:'off', zh:'fp32 全精度', en:'fp32 full',
+       zhDesc:'不量化，精度最高，权重内存是 int8 的 4 倍。',
+       enDesc:'No quantization. Best quality, 4x the memory of int8.'},
+    ];
+    function quantName(id){
+      const m = quantModes.find(x=>x.id===id) || quantModes[0];
+      return lang.value === 'en' ? m.en : m.zh;
+    }
+    function quantDesc(id){
+      const m = quantModes.find(x=>x.id===id) || quantModes[0];
+      return lang.value === 'en' ? m.enDesc : m.zhDesc;
+    }
     const nodeCfgStatus = ref({});
     const nodeCfgEmbGlobal = ref({});
 
@@ -1930,12 +2084,14 @@ createApp({
       return isEN()?v[1]:v[0];
     }
     function quantText(q){
-      if(!q || q==='off') return isEN()?'off':'不量化';
+      if(!q || q==='off') return isEN()?'fp32':'不量化';
       if(q==='int8-model') return 'int8 · model';
       if(q==='int8-mixed') return 'int8 · mixed';
       if(q==='int8-local') return 'int8 · local';
+      if(q==='int4-local') return 'int4 · local';
       return q;
     }
+    const vecIndex = computed(()=> embeddingData.value.index || {});
     const embOnlineNodes = computed(()=>(embeddingData.value.nodes||[]).filter(n=>n.status==='online'));
     const embOnlineCount = computed(()=>embOnlineNodes.value.length);
     const embReadyCount = computed(()=>embOnlineNodes.value.filter(n=>n.embedding && n.embedding.state==='ready').length);
@@ -2037,17 +2193,17 @@ createApp({
           nodeCfgForm.embProvider = eo.provider || d.embedding_global.provider || 'local';
           nodeCfgForm.embModel = eo.model || (nodeCfgModels.value[0] && nodeCfgModels.value[0].spec.id) || '';
           nodeCfgForm.embThreads = eo.threads ?? null;
-          nodeCfgForm.embQuantize = eo.quantize || 'auto';
+          nodeCfgForm.embQuantize = eo.quantize || 'int8';
           nodeCfgForm.embAutoDownload = eo.auto_download !== false;
           nodeCfgForm.embBaseUrl = eo.base_url || '';
           nodeCfgForm.embDim = eo.dim ?? null;
           nodeCfgForm.embApiKey = '';
         }else{
           nodeCfgForm.embMode = 'inherit';
-          nodeCfgForm.embProvider = 'local';
-          nodeCfgForm.embModel = (nodeCfgModels.value[0] && nodeCfgModels.value[0].spec.id) || 'awaembdding-v1-flash';
+          nodeCfgForm.embProvider = 'openai';
+          nodeCfgForm.embModel = d.embedding_global.model || '';
           nodeCfgForm.embThreads = null;
-          nodeCfgForm.embQuantize = 'auto';
+          nodeCfgForm.embQuantize = 'int8';
           nodeCfgForm.embAutoDownload = true;
           nodeCfgForm.embBaseUrl = d.embedding_global.base_url || '';
           nodeCfgForm.embDim = null;
@@ -2066,7 +2222,7 @@ createApp({
       }
       if(nodeCfgForm.embMode==='custom'){
         const e = {enabled:true, provider:nodeCfgForm.embProvider, auto_download:!!nodeCfgForm.embAutoDownload,
-          quantize: nodeCfgForm.embQuantize || 'auto'};
+          quantize: nodeCfgForm.embQuantize || 'int8'};
         if(nodeCfgForm.embModel) e.model = nodeCfgForm.embModel;
         if(nodeCfgForm.embThreads) e.threads = Number(nodeCfgForm.embThreads);
         if(nodeCfgForm.embProvider==='openai'){
@@ -2264,12 +2420,13 @@ createApp({
       shardPolicies, rebalancing, doRebalance, autoShard, setShards, moveRoute,
       sugItems, showSug, onQueryInput, pickSug, hideSug, seeds, hot, crawl, logs, nodes, assignments,
       searchQuery, searchRes, searching, qLogs, config, keys, enqueueText, hdrKey, hdrVal,
-      toasts, showKeyModal, createdKey, newKey, newSeed, scopeOptions, scopeText,
+      toasts, showKeyModal, createdKey, newKey, newSeed, scopeOptions, scopeText, apiDocs, apiBase,
       nodeMeta, showNodeModal, joinCmd, nodeForm, rules, ruleQuery, filteredRules,
       showNodeCfg, nodeCfgDefaults, nodeCfgForm, nodeCfg, openNodeCfg, saveNodeCfg,
+      quantModes, quantName, quantDesc,
       ICONS, menu, crumb, queuePct, lang, setLang, isEN,
       embeddingData, embLoading, embBusy, embBusyBackfill,
-      embCoverage, embBackfillPct, embReadyRate, embReadyCount, embOnlineCount, quantText,
+      embCoverage, embBackfillPct, embReadyRate, embReadyCount, embOnlineCount, quantText, vecIndex,
       nodeCfgModelReady, loadEmbedding, downloadModel, backfillEmb,
       embStateText, embStateClass, nodeEmb, nodeCfgModels, nodeCfgStatus, nodeCfgEmbGlobal,
       doLogin, logout, go, refreshAll, loadDocs, loadLogs, loadNodes, loadAssign, loadQLogs,

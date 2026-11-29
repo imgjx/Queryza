@@ -40,17 +40,27 @@ func TestQuantCompare(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s fp32 加载失败: %v", c.id, err)
 		}
-		e8, q8, err := newEncoder(c.dir, spec, 8, "auto")
+		e8, q8, err := newEncoder(c.dir, spec, 8, "int8")
 		if err != nil {
 			t.Fatalf("%s int8 加载失败: %v", c.id, err)
+		}
+		e4, q4, err := newEncoder(c.dir, spec, 8, "int4")
+		if err != nil {
+			t.Fatalf("%s int4 加载失败: %v", c.id, err)
 		}
 		for _, text := range texts {
 			ids := tok.Encode(text)
 			v32, _ := e32.Encode(ids)
 			v8, _ := e8.Encode(ids)
-			t.Logf("%s %q cos=%.8f", c.id, text, cosOf(v32, v8))
-			if cos := cosOf(v32, v8); cos < 0.995 {
-				t.Errorf("%s 量化偏差过大 cos=%.6f", c.id, cos)
+			v4, _ := e4.Encode(ids)
+			c8, c4 := cosOf(v32, v8), cosOf(v32, v4)
+			t.Logf("%s %q int8=%.8f int4=%.8f", c.id, text, c8, c4)
+			if c8 < 0.995 {
+				t.Errorf("%s int8 偏差过大 cos=%.6f", c.id, c8)
+			}
+			// int4 只有 15 个量化级，偏差约 0.02~0.035，属于"内存优先"档
+			if c4 < 0.96 {
+				t.Errorf("%s int4 偏差过大 cos=%.6f", c.id, c4)
 			}
 		}
 		// 简单延迟对比
@@ -62,6 +72,6 @@ func TestQuantCompare(t *testing.T) {
 			}
 			return time.Since(start) / 10
 		}
-		t.Logf("%s quant: fp32=%s int8=%s (%s -> %s)", c.id, q32, q8, bench(e32), bench(e8))
+		t.Logf("%s quant: fp32=%s int8=%s int4=%s (%s -> %s -> %s)", c.id, q32, q8, q4, bench(e32), bench(e8), bench(e4))
 	}
 }

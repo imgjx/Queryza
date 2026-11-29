@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 )
 
@@ -24,6 +23,10 @@ func dequantInto(out []float32, q *QTensor, threads int) {
 	rows, cols := q.Shape[0], q.Shape[1]
 	if threads < 1 {
 		threads = 1
+	}
+	if q.Bits == 4 {
+		dequant4(out, q, threads)
+		return
 	}
 	if q.Block <= 0 {
 		// 按行量化（模型自带）
@@ -54,6 +57,35 @@ func dequantInto(out []float32, q *QTensor, threads int) {
 				sc := q.Scale[r*nb+b]
 				for i := lo; i < hi; i++ {
 					dst[i] = float32(src[i]) * sc
+				}
+			}
+		}
+	})
+}
+
+// dequant4 还原 4bit 打包权重：每字节两个值，低 4 位在前，值域 [-8,7]。
+func dequant4(out []float32, q *QTensor, threads int) {
+	rows, cols := q.Shape[0], q.Shape[1]
+	half := (cols + 1) / 2
+	block := q.Block
+	nb := (cols + block - 1) / block
+	parallelFor(rows, threads, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			dst := out[r*cols : (r+1)*cols]
+			src := q.Data[r*half : (r+1)*half]
+			for b := 0; b < nb; b++ {
+				lo := b * block
+				hi := lo + block
+				if hi > cols {
+					hi = cols
+				}
+				sc := q.Scale[r*nb+b]
+				for i := lo; i < hi; i += 2 {
+					v := byte(src[i/2])
+					dst[i] = float32(int(v&0x0F)-8) * sc
+					if i+1 < hi {
+						dst[i+1] = float32(int(v>>4)-8) * sc
+					}
 				}
 			}
 		}
@@ -501,17 +533,27 @@ func newEncoder(dir string, spec *ModelSpec, threads int, quantize string) (enco
 	if err != nil {
 		return nil, "", err
 	}
+	mode := NormalizeQuant(quantize)
 	quant := "off"
-	if !strings.EqualFold(quantize, "off") && !strings.EqualFold(quantize, "none") {
+	if mode != "off" {
+		bits := 8
+		if mode == "int4" {
+			bits = 4
+		}
 		fromModel := 0
-		for _, f := range spec.QuantFiles {
-			fromModel += w.ApplyQuantOverlay(dir, f)
-			if fromModel > 0 {
-				break
+		if bits == 8 {
+			// 模型自带的量化权重只有 int8 格式；int4 一律本机重新量化
+			for _, f := range spec.QuantFiles {
+				fromModel += w.ApplyQuantOverlay(dir, f)
+				if fromModel > 0 {
+					break
+				}
 			}
 		}
-		local := w.Quantize()
+		local := w.Quantize(bits)
 		switch {
+		case bits == 4 && local > 0:
+			quant = "int4-local"
 		case fromModel > 0 && local > 0:
 			quant = "int8-mixed"
 		case fromModel > 0:

@@ -274,6 +274,7 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "embedding"},
 			"self_id":            s.cfg.Cluster.NodeID,
 			"models":             s.embeddingModels(),
+			"quant_modes":        embedding.QuantModes,
 			"embedding_global":   publicEmbedding(s.cfg.GlobalEmbedding()),
 			"embedding_override": ov[nodeID].Embedding,
 			"embedding_status":   s.embeddingStatusFor(nodeID),
@@ -564,9 +565,10 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 		if rc.Embedding.APIKey == "" {
 			rc.Embedding.APIKey = old.APIKey
 		}
-		if rc.Embedding.Provider == "" {
-			rc.Embedding.Provider = "openai"
-		}
+		// 共用配置只承载 OpenAI 兼容服务：本地模型目录、线程数、量化档位都是
+		// 节点本地的，必须写在节点独立配置里，否则多节点会共用一份错误路径。
+		rc.Embedding.Provider = "openai"
+		rc.Embedding.Quantize = ""
 		if rc.Embedding.ModelsDir == "" {
 			rc.Embedding.ModelsDir = old.ModelsDir
 		}
@@ -826,6 +828,14 @@ func hashOf(u string) string { return crawler.URLHash(u) }
 
 // ---------- 向量模型 ----------
 
+// vecStats 返回本节点 HNSW 索引状态。
+func (s *Server) vecStats() map[string]interface{} {
+	if s.indexer == nil || s.indexer.Vec() == nil {
+		return map[string]interface{}{"state": "idle"}
+	}
+	return s.indexer.Vec().Stats()
+}
+
 // aEmbedding 返回内置模型、当前节点状态、所有节点上报的状态与补齐进度。
 // embeddingModels 返回模型目录 + 本节点是否已下载，供后台页面与节点配置共用。
 func (s *Server) embeddingModels() []map[string]interface{} {
@@ -862,7 +872,8 @@ func (s *Server) aEmbedding(w http.ResponseWriter, r *http.Request) {
 		"global":     publicEmbedding(s.cfg.GlobalEmbedding()),
 		"docs_total": total, "docs_embedded": embedded,
 		"backfill": map[string]interface{}{"done": bfDone, "total": bfTotal, "running": bfRunning},
-		"self_id":  s.cfg.Cluster.NodeID,
+		"index":    s.vecStats(), "quant_modes": embedding.QuantModes,
+		"self_id": s.cfg.Cluster.NodeID,
 	})
 }
 

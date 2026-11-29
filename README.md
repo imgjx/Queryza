@@ -68,7 +68,7 @@ query → normalize → C++ tokenizer → parallel recall (inverted BM25 / vecto
 
 - Tokenization, BM25, cosine similarity and RRF live in `algo/` (C++) and are called through cgo; the algorithm layer is compiled into a static library and linked into the binary.
 - A single node (standalone, or only the local node online) returns raw local scores; with several nodes, each node's results are min-max normalized, then merged and deduplicated by node weight.
-- Vector recall: documents are embedded asynchronously through an OpenAI-compatible `embeddings` endpoint or a local model, vectors are stored as MySQL BLOBs, and queries compute cosine over the candidate set (brute force today; swap in HNSW when the corpus grows).
+- Vector recall: documents are embedded asynchronously through an OpenAI-compatible `embeddings` endpoint or a local model, vectors are stored as MySQL BLOBs **and** kept in an in-memory HNSW graph (hnswlib, C++ via cgo). Queries walk the graph instead of scanning the table: ~0.6 ms for 500 neighbours over 3.5 k vectors, and it stays sub-linear as the corpus grows. While the graph is being built (or right after a model dimension change) search transparently falls back to the SQL scan.
 
 ## Vector models
 
@@ -117,12 +117,17 @@ Assignments pushed from the admin console reach child nodes through the heartbea
 
 ### Quantization
 
-Local models are quantized to **int8 in blocks of 64 values** by default (`quantize: auto`), which keeps weights at about **1/4 of the fp32 memory** at a cost of roughly 15–20 % latency. Cosine similarity against fp32 stays above 0.9998 on every built-in model. Two ways it happens:
+Quantization is a **deploy-time setting of each node** (`quantize` in the node's own embedding config), because weights and memory are machine-bound. The shared config only covers OpenAI-compatible endpoints. Three tiers:
 
-1. if the model repo ships its own quantized weights (`model.int8.safetensors` plus a `.scale` tensor), those are used as-is;
-2. otherwise the node quantizes the fp32 weights on load — no extra files, no Python, no re-download.
+| Tier | Weight memory | Cosine vs fp32 | Use when |
+|---|---|---|---|
+| `int8` (default) | ~1/4 of fp32 | > 0.9998 | most deployments |
+| `int4` | ~1/5 of fp32 | ~0.97 | small-memory nodes, many models per host |
+| `off` (fp32) | 4× int8 | exact | quality first, short texts |
 
-Set `quantize: off` to keep fp32 weights (fastest encoding, 4× memory). Quantization does not change the vector dimension, but vectors produced with different settings are not comparable at the margin, so re-run the backfill after switching.
+On `int8`, weights shipped by the model repo (`model.int8.safetensors` plus `.scale`) are used as-is; otherwise the node blocks-quantizes on load — no extra files, no Python, no re-download. `int4` always converts locally (32 values per block, two nibbles per byte).
+
+Quantization does not change the vector dimension, but vectors produced with different tiers are not comparable at the margin, so re-run the backfill after switching.
 
 Details, model notes and benchmarks: [`docs/vector-models.md`](docs/vector-models.md).
 
@@ -419,7 +424,8 @@ Fields that are not set inherit the global configuration.
 
 ## Known limitations
 
-- Vector recall is brute-force cosine over the candidate set; at millions of documents switch to HNSW or a dedicated vector store.
+- The vector index is in-memory and capped (100 k vectors by default, plus a 768 MB budget); beyond that only the newest documents are indexed and the stats flag it as truncated.
+- HNSW is approximate: recall is ~99 % at `ef=96` on built-in models, not exact.
 - The scheduler is a single point with no automatic failover.
 - The inverted index lives in MySQL; at large scale move it to dedicated index files or a column store.
 - Some sites (e.g. 52pojie) sit behind Cloudflare and return 403 with default headers — configure cookies or a proxy.
@@ -438,7 +444,7 @@ Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 | Replicas | one primary and one replica per domain; search keeps working when the primary dies |
 | Auth | unsigned / forged / unregistered node all return 401 |
 | Rule hits | cnblogs, ithome, infoq, jianshu, douban, sspai extracted by their own rules |
-| Vector | `awaembdding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; ~7 ms per query on cache hit |
+| Vector | `awaembdding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; HNSW built in 0.6 s, 0.57 ms per 500-candidate recall; ~7 ms end-to-end on cache hit |
 
 ### Performance (after the 0.1.1 optimisation pass)
 
@@ -457,6 +463,10 @@ Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 Crawl throughput ≈ active domains × (1000 / `per_domain_interval_ms`). With the default 400 ms per-domain interval that is 2.5 pages/s per site — the hard ceiling of the whole pipeline. Go faster by adding domains, or lower the interval per node in the console (429 risk).
 
 The in-memory index loads in the background (2900 documents take about 8 s); until it is ready search falls back to SQL. Above `limits.max_mem_docs` (default 200 k) the in-memory index is abandoned, so the box never runs out of memory.
+
+## Third-party
+
+- [`hnswlib`](https://github.com/nmslib/hnswlib) (Apache-2.0) — HNSW graph used by the vector index; vendored under `algo/hnswlib/`.
 
 ## License
 

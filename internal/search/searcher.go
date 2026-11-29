@@ -24,6 +24,7 @@ type Searcher struct {
 	embedder *index.Embedder
 	nodeID   string
 	mem      *index.MemIndex
+	vec      *index.VecIndex
 }
 
 func New(db *store.DB, cache *store.Cache, cfg config.SearchConfig, embedder *index.Embedder, nodeID string) *Searcher {
@@ -32,6 +33,9 @@ func New(db *store.DB, cache *store.Cache, cfg config.SearchConfig, embedder *in
 
 // SetMemIndex 挂载内存倒排索引；就绪后检索走内存，否则回落 SQL。
 func (s *Searcher) SetMemIndex(m *index.MemIndex) { s.mem = m }
+
+// SetVectorIndex 挂载 HNSW 向量索引；就绪后向量召回走图，否则回落全表扫描。
+func (s *Searcher) SetVectorIndex(v *index.VecIndex) { s.vec = v }
 
 type Result struct {
 	Query  string            `json:"query"`
@@ -157,27 +161,7 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
 		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
-			rows, err := s.db.QueryContext(ctx, `SELECT id,embedding FROM documents
-				WHERE embedding IS NOT NULL AND embedding_dim=? LIMIT 5000`, len(qv))
-			if err == nil {
-				var ids []int64
-				var docs [][]float32
-				for rows.Next() {
-					var id int64
-					var b []byte
-					if rows.Scan(&id, &b) == nil {
-						ids = append(ids, id)
-						docs = append(docs, index.BytesToFloats(b))
-					}
-				}
-				rows.Close()
-				if len(docs) > 0 {
-					sims := algo.CosineBatch(qv, docs, len(qv))
-					for i, id := range ids {
-						vec[id] = sims[i]
-					}
-				}
-			}
+			vec = s.vectorScores(ctx, qv, vecCandidates, allow)
 		}
 	}
 

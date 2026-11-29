@@ -52,6 +52,7 @@ func normCfg(c config.EmbeddingConfig) config.EmbeddingConfig {
 	if c.BatchSize <= 0 {
 		c.BatchSize = 8
 	}
+	c.Quantize = NormalizeQuant(c.Quantize)
 	return c
 }
 
@@ -105,6 +106,13 @@ func (m *Manager) Reload(cfg config.EmbeddingConfig) {
 		m.setStatus(func(s *Status) {
 			s.State = "loading"
 			s.Message = "正在准备本地模型"
+			// 立即展示目标模型的维度与名称，避免加载期间沿用上一个模型的数字
+			if spec := ResolveModel(cfg.Model); spec != nil {
+				s.Model = spec.ID
+				s.ModelName = spec.Name
+				s.Dim = spec.Dim
+				s.Pooling = spec.Pooling
+			}
 		})
 		go m.loadLocal(ctx, gen, cfg)
 		return

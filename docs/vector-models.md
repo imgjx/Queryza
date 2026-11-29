@@ -98,10 +98,20 @@ A download that fails midway switches to the other source and retries; files are
 
 ### Quantization
 
-`quantize: auto` (the default) keeps local weights in **int8**, about 1/4 of the fp32 memory. The order is:
+Quantization is picked **per node at deploy time** (`quantize` in the node's own embedding config) — the shared config only covers OpenAI-compatible endpoints. Three tiers:
+
+| Tier | Weight memory | cos vs fp32 | When |
+|---|---|---|---|
+| `int8` (default) | ~1/4 of fp32 | > 0.9998 | most deployments |
+| `int4` | ~1/5 of fp32 | 0.96–0.99 | small-memory nodes, many models per host |
+| `off` | 4× int8 | exact | quality first |
+
+For `int8` the order is:
 
 1. if the repo ships its own quantized weights — `model.int8.safetensors` with a matching `.scale` tensor — they are applied first;
 2. whatever is left is quantized on the node at load time — symmetric, in **blocks of 64 values** (`scale = max|x| / 127` per block), which keeps cosine error under 0.02 % even at 768 dims.
+
+`int4` always converts locally: symmetric, **blocks of 32 values** (`scale = max|x| / 7`), two nibbles packed per byte. Measured cosine vs fp32: awa 0.978, bge-small 0.967, m3e 0.989 — fine for recall, visible on fine-grained reranking.
 
 Only 2-D matrices above 16 K elements are quantized; token embeddings and the whitening matrix stay fp32 because they are read row-by-row rather than through the matrix kernel.
 
@@ -114,7 +124,7 @@ At inference each layer is dequantized into a reusable buffer right before the m
 | bge-base-zh-v1.5 | 768 | 233 ms | 262 ms | 0.99987 |
 | m3e-small | 512 | 42.9 ms | 49.9 ms | 0.99993 |
 
-`quantize: off` keeps fp32: fastest encoding, 4× memory. Dimensions never change, but vectors from different settings are not comparable at the margin — re-run the backfill after switching.
+Dimensions never change across tiers, but vectors from different settings are not comparable at the margin — re-run the backfill after switching.
 
 ### OpenAI-compatible (`provider: openai`)
 

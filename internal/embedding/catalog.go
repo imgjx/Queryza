@@ -120,6 +120,34 @@ func ResolveModel(id string) *ModelSpec {
 	return nil
 }
 
+// QuantMode 是部署时可选的量化档位。
+type QuantMode struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Desc   string `json:"desc"`
+	DescEN string `json:"desc_en"`
+}
+
+// QuantModes 是后台下拉可选项，顺序即展示顺序，第一项为默认。
+var QuantModes = []QuantMode{
+	{ID: "int8", Name: "int8 分块量化", Desc: "权重约占 fp32 的 1/4，余弦偏差 <0.001，默认推荐", DescEN: "1/4 of fp32 size, cosine drift <0.001. Default."},
+	{ID: "int4", Name: "int4 分组量化", Desc: "权重约占 fp32 的 1/5，内存优先，余弦偏差约 0.03", DescEN: "~1/5 of fp32 size, memory-first; cosine drift around 0.03."},
+	{ID: "off", Name: "fp32 全精度", Desc: "不量化，精度最高，内存与首次加载开销最大", DescEN: "No quantization. Best quality, highest memory."},
+}
+
+// NormalizeQuant 把配置里的量化档位归一到 int8 / int4 / off，空值与旧值按 int8 处理。
+func NormalizeQuant(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "off", "none", "fp32", "float", "false", "0":
+		return "off"
+	case "int4", "q4", "4bit", "4":
+		return "int4"
+	case "int8", "q8", "8bit", "8", "auto", "":
+		return "int8"
+	}
+	return "int8"
+}
+
 // LoadedModel 是当前 Provider 的只读快照。
 type LoadedModel struct {
 	Spec    *ModelSpec
@@ -136,7 +164,7 @@ type Status struct {
 	ModelName    string    `json:"model_name"`
 	Dim          int       `json:"dim"`
 	Pooling      string    `json:"pooling"`
-	Quant        string    `json:"quant"` // off | int8-model | int8-local
+	Quant        string    `json:"quant"` // off | int8-model | int8-mixed | int8-local | int4-local
 	Threads      int       `json:"threads"`
 	Endpoint     string    `json:"endpoint"`
 	Dir          string    `json:"dir"`

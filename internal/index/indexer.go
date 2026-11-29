@@ -30,6 +30,8 @@ type Indexer struct {
 	batch *batcher
 	// mem 内存倒排，写入成功后同步增量，检索立即可见
 	mem *MemIndex
+	// vec HNSW 向量索引，向量写入成功后同步增量
+	vec *VecIndex
 	// embedQ 向量化队列：按批合并，避免每篇文档开一个 goroutine 把本地模型打满
 	embedQ chan embedJob
 	// backfillMu 串行化历史向量补齐（自动 + 手动）
@@ -47,6 +49,12 @@ func (ix *Indexer) SetMemIndex(m *MemIndex) { ix.mem = m }
 // Mem 返回内存索引，供权重调整后同步。
 func (ix *Indexer) Mem() *MemIndex { return ix.mem }
 
+// SetVectorIndex 挂载 HNSW 向量索引（可为 nil）。
+func (ix *Indexer) SetVectorIndex(v *VecIndex) { ix.vec = v }
+
+// Vec 返回向量索引。
+func (ix *Indexer) Vec() *VecIndex { return ix.vec }
+
 func NewIndexer(db *store.DB, cache *store.Cache, limits config.LimitsConfig, embedder *Embedder) *Indexer {
 	ix := &Indexer{db: db, cache: cache, limits: limits, embedder: embedder}
 	ix.batch = newBatcher(ix)
@@ -56,8 +64,9 @@ func NewIndexer(db *store.DB, cache *store.Cache, limits config.LimitsConfig, em
 }
 
 type embedJob struct {
-	id   int64
-	text string
+	id     int64
+	domain string
+	text   string
 }
 
 func (ix *Indexer) Embedder() *Embedder { return ix.embedder }
@@ -228,7 +237,7 @@ func (ix *Indexer) afterIndex(ctx context.Context, doc *store.Document, tokens [
 	if ix.embedder != nil && ix.embedder.Enabled() && doc.ID != 0 {
 		text := doc.Title + "\n" + doc.Content
 		select {
-		case ix.embedQ <- embedJob{id: doc.ID, text: text}:
+		case ix.embedQ <- embedJob{id: doc.ID, domain: doc.Domain, text: text}:
 		default:
 			// 队列满时丢弃：历史补齐任务会把漏掉的文档补回来
 		}
@@ -286,7 +295,16 @@ func (ix *Indexer) embedWorker() {
 			stmt.ExecContext(context.Background(), FloatsToBytes(vecs[i]), len(vecs[i]), b.id)
 		}
 		stmt.Close()
-		tx.Commit()
+		if err := tx.Commit(); err != nil {
+			continue
+		}
+		if ix.vec != nil {
+			for i, b := range batch {
+				if len(vecs[i]) > 0 {
+					ix.vec.Add(b.id, b.domain, vecs[i])
+				}
+			}
+		}
 	}
 }
 
@@ -338,20 +356,21 @@ func (ix *Indexer) BackfillEmbeddings(ctx context.Context, limit int) (int, erro
 		if ctx.Err() != nil {
 			return done, ctx.Err()
 		}
-		rows, err := ix.db.QueryContext(ctx, `SELECT id,title,LEFT(content,6000) FROM documents
+		rows, err := ix.db.QueryContext(ctx, `SELECT id,domain,title,LEFT(content,6000) FROM documents
 			WHERE embedding IS NULL ORDER BY id LIMIT ?`, batch)
 		if err != nil {
 			return done, err
 		}
 		type item struct {
-			id    int64
-			title string
-			body  string
+			id     int64
+			domain string
+			title  string
+			body   string
 		}
 		var items []item
 		for rows.Next() {
 			var it item
-			if rows.Scan(&it.id, &it.title, &it.body) == nil {
+			if rows.Scan(&it.id, &it.domain, &it.title, &it.body) == nil {
 				items = append(items, it)
 			}
 		}
@@ -389,6 +408,13 @@ func (ix *Indexer) BackfillEmbeddings(ctx context.Context, limit int) (int, erro
 		stmt.Close()
 		if err := tx.Commit(); err != nil {
 			return done, err
+		}
+		if ix.vec != nil {
+			for i, it := range items {
+				if i < len(vecs) && len(vecs[i]) > 0 {
+					ix.vec.Add(it.id, it.domain, vecs[i])
+				}
+			}
 		}
 		if done < limit {
 			time.Sleep(120 * time.Millisecond)

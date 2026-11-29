@@ -10,7 +10,8 @@ all: build
 # 算法层编为静态库，最终二进制自包含，分发时不需要附带 .so
 algo:
 	cd algo && $(CXX) $(CXXFLAGS) -c qzalgo.cpp -o qzalgo.o
-	cd algo && ar rcs libqzalgo.a qzalgo.o
+	cd algo && $(CXX) $(CXXFLAGS) -c qzhnsw.cpp -o qzhnsw.o
+	cd algo && ar rcs libqzalgo.a qzalgo.o qzhnsw.o
 	@echo "built algo/libqzalgo.a"
 
 build: algo
@@ -28,4 +29,4 @@ dist: build
 	@bash scripts/dist.sh $(VERSION) $$(go env GOARCH)
 
 clean:
-	rm -rf bin dist algo/libqzalgo.so algo/libqzalgo.a algo/qzalgo.o
+	rm -rf bin dist algo/libqzalgo.so algo/libqzalgo.a algo/qzalgo.o algo/qzhnsw.o

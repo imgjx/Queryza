@@ -66,7 +66,7 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
 		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
-			vec = s.vectorScores(ctx, qv, 5000)
+			vec = s.vectorScores(ctx, qv, vecCandidates, allow)
 		}
 	}
 
@@ -160,9 +160,30 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 	return res, nil
 }
 
-// vectorScores 拉取有向量的文档并算余弦相似度（仅启用向量检索时使用）。
-func (s *Searcher) vectorScores(ctx context.Context, qv []float32, limit int) map[int64]float64 {
+// vecCandidates 是向量召回的候选数：HNSW 取这么多近邻，再做 min-max 归一化后与 BM25 融合。
+const vecCandidates = 200
+
+// vectorScores 返回查询向量与库内文档的相似度（已归一化到 0~1）。
+// 优先走 HNSW 图；索引未就绪（启动构建中 / 维度不匹配）时才回退全表扫描。
+func (s *Searcher) vectorScores(ctx context.Context, qv []float32, limit int, allow map[string]bool) map[int64]float64 {
 	out := map[int64]float64{}
+	if limit <= 0 {
+		limit = vecCandidates
+	}
+	if s.vec != nil && s.vec.Ready() {
+		if s.vec.Dim() == len(qv) {
+			hits := s.vec.Search(qv, limit, allow)
+			if len(hits) == 0 {
+				return out
+			}
+			raw := make(map[int64]float64, len(hits))
+			for _, h := range hits {
+				raw[h.DocID] = h.Score
+			}
+			return NormalizeMap(raw)
+		}
+		// 维度不一致：模型刚切换、索引还没重建，走回退路径
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,embedding FROM documents
 		WHERE embedding IS NOT NULL AND embedding_dim=? LIMIT ?`, len(qv), limit)
 	if err != nil {

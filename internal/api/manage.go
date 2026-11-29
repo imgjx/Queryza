@@ -22,8 +22,8 @@ func (s *Server) routeManage(w http.ResponseWriter, r *http.Request, sub string)
 	switch sub {
 	case "whoami":
 		writeJSON(w, 200, map[string]interface{}{
-			"ok": true, "key_id": key.ID, "name": key.Name, "scopes": auth.HasScope(key, "admin"),
-			"scope_list": strings.Split(key.Scopes, ","), "qps_limit": key.QPSLimit,
+			"ok": true, "key_id": key.ID, "name": key.Name, "scopes": strings.Split(key.Scopes, ","),
+			"is_admin": auth.HasScope(key, "admin"), "qps_limit": key.QPSLimit,
 			"daily_quota": key.DailyQuota, "daily_used": key.DailyUsed,
 			"result_max": key.ResultMax, "all_scopes": auth.AllScopes,
 		})

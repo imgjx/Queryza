@@ -111,6 +111,10 @@ func main() {
 	indexer.SetMemIndex(memIdx)
 	searcher.SetMemIndex(memIdx)
 	go memIdx.Build(db)
+	// HNSW 向量索引：模型就绪后后台建图，建好前检索自动回退
+	vecIdx := index.NewVecIndex(cfg.Limits.MaxVectors)
+	indexer.SetVectorIndex(vecIdx)
+	searcher.SetVectorIndex(vecIdx)
 
 	proxies := loadProxyGroup(db, cfg.Crawler.ProxyGroup)
 	cr := crawler.New(cfg, db, cache, cfg.Cluster.NodeID, proxies, indexer)
@@ -139,6 +143,7 @@ func main() {
 	if cfg.Cluster.Role != "node" {
 		go watchNodeOverride(ctx, db, cfg, cr, indexer, lastCfgFp, lastEmbFp)
 	}
+	go index.KeepVecIndex(ctx, vecIdx, db, embedder)
 	go indexer.StartAutoBackfill(ctx)
 	go master.StartMaintenance(ctx)
 	go func() {
