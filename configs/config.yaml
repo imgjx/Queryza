@@ -120,11 +120,14 @@ embedding:
   auto_backfill: true     # 模型就绪后自动补齐历史文档向量
   batch_size: 8
   query_prefix: ""        # 留空用模型自带查询指令（BGE 系列）
-  # 本地量化：auto = 模型自带量化权重优先，没有则本机 int8 量化（内存约 1/4）；off = 不量化
-  quantize: auto
+  # 本地量化（仅节点独立配置生效）：int8 = 模型自带 int8 权重优先，没有则本机分块量化（内存约 1/4）
+  #   int4 = 本机 4bit 分组量化（内存约 1/5，精度略降）；off = fp32 不量化
+  quantize: int8
 
 limits:
   max_db_docs_per_node: 1000000
+  # HNSW 向量索引条数上限（另受 768MB 内存预算约束）
+  max_vectors: 100000
   max_redis_docs: 20000
   max_redis_hot: 200
   crawl_queue_max: 500000
