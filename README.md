@@ -22,6 +22,10 @@ Current version **v0.1.3**. Focused on **text search** (keyword + optional vecto
 |---|---|
 | ![](docs/screenshots/11-assign.jpg) | ![](docs/screenshots/09-search.jpg) |
 
+| Node settings (model + quantization) | API reference (scopes & examples) |
+|---|---|
+| ![](docs/screenshots/13-node-config.jpg) | ![](docs/screenshots/14-api-docs.jpg) |
+
 ---
 
 ## Architecture

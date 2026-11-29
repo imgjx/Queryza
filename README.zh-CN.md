@@ -22,6 +22,10 @@
 |---|---|
 | ![](docs/screenshots/11-assign.jpg) | ![](docs/screenshots/09-search.jpg) |
 
+| 节点独立配置（模型 + 量化） | API 文档（权限与示例） |
+|---|---|
+| ![](docs/screenshots/13-node-config.jpg) | ![](docs/screenshots/14-api-docs.jpg) |
+
 ---
 
 ## 架构
