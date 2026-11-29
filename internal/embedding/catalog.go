@@ -79,7 +79,7 @@ var Catalog = []ModelSpec{
 		ID: "m3e-base", Name: "m3e-base",
 		Repo: "moka-ai/m3e-base", URL: "https://huggingface.co/moka-ai/m3e-base",
 		Arch: "bert", Dim: 768, Pooling: "mean",
-		Files:     []string{"pytorch_model.bin", "tokenizer.json", "config.json", "1_Pooling/config.json"},
+		Files:     []string{"model.safetensors", "tokenizer.json", "config.json", "1_Pooling/config.json"},
 		SizeMB:    400,
 		Languages: []string{"zh"},
 		Desc:      "M3E 中文 base 模型，12 层 768 维，长文本语义更丰富。",
