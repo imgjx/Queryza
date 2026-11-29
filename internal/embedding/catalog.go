@@ -14,8 +14,6 @@ type ModelSpec struct {
 	Name        string   `json:"name"`
 	Repo        string   `json:"repo"`
 	URL         string   `json:"url"`
-	Tip         string   `json:"tip,omitempty"`
-	TipEN       string   `json:"tip_en,omitempty"`
 	Arch        string   `json:"arch"`    // awa | bert
 	Dim         int      `json:"dim"`     // 输出维度
 	Pooling     string   `json:"pooling"` // mean | cls
@@ -34,7 +32,6 @@ var Catalog = []ModelSpec{
 	{
 		ID: "awaembdding-v1-flash", Name: "awaembedding-v1-flash",
 		Repo: "imgjx/awaembdding-v1-flash", URL: "https://huggingface.co/imgjx/awaembdding-v1-flash",
-		Tip: "轻量推荐", TipEN: "Lightweight pick",
 		Arch: "awa", Dim: 256, Pooling: "mean",
 		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
 		SizeMB:    48,

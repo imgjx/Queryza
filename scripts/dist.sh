@@ -2,7 +2,7 @@
 # 构建 Linux 发布包：dist/queryza-<version>-linux-<arch>.tar.gz
 set -euo pipefail
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.1.3}"
 ARCH="${2:-amd64}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

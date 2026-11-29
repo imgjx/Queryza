@@ -99,6 +99,12 @@ type CrawlerConfig struct {
 	BlockDomains        []string          `yaml:"block_domains"`
 	SeedFile            string            `yaml:"seed_file"`
 	AutoStart           bool              `yaml:"auto_start"`
+
+	// Sitemap 自动发现：抓取开始后先读 robots.txt / sitemap.xml，把站点地图里的 URL 灌进队列
+	Sitemap           bool `yaml:"sitemap" json:"sitemap"`
+	SitemapMaxURLs    int  `yaml:"sitemap_max_urls" json:"sitemap_max_urls"`
+	SitemapMaxFiles   int  `yaml:"sitemap_max_files" json:"sitemap_max_files"`
+	SitemapMaxDomains int  `yaml:"sitemap_max_domains" json:"sitemap_max_domains"`
 }
 
 type SearchConfig struct {
@@ -201,6 +207,7 @@ func defaults() *Config {
 		Crawler: CrawlerConfig{
 			Enabled: true, Mode: "targeted", TimeoutSec: 15, MaxDepth: 2, MaxPagesPerRun: 200,
 			Concurrency: 8, RespectRobots: true, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			Sitemap: true, SitemapMaxURLs: 3000, SitemapMaxFiles: 20, SitemapMaxDomains: 200,
 			DefaultHeaders: map[string]string{
 				"User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36",
 				"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -434,6 +441,7 @@ type RuntimeConfig struct {
 	CrawlerMode    *string           `json:"crawler_mode,omitempty"`
 	ProxyGroup     *string           `json:"proxy_group,omitempty"`
 	CrawlerEnabled *bool             `json:"crawler_enabled,omitempty"`
+	CrawlerSitemap *bool             `json:"crawler_sitemap,omitempty"`
 	DefaultHeaders map[string]string `json:"default_headers,omitempty"`
 }
 
@@ -463,6 +471,9 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if rc.CrawlerEnabled != nil {
 		c.Crawler.Enabled = *rc.CrawlerEnabled
 	}
+	if rc.CrawlerSitemap != nil {
+		c.Crawler.Sitemap = *rc.CrawlerSitemap
+	}
 	if len(rc.DefaultHeaders) > 0 {
 		c.Crawler.DefaultHeaders = rc.DefaultHeaders
 	}
@@ -474,7 +485,8 @@ func (c *Config) RuntimeJSON() string {
 	rc := RuntimeConfig{
 		Search: &c.Search, Limits: &c.Limits, Embedding: &base,
 		CrawlerMode: &c.Crawler.Mode, ProxyGroup: &c.Crawler.ProxyGroup,
-		CrawlerEnabled: &c.Crawler.Enabled, DefaultHeaders: c.Crawler.DefaultHeaders,
+		CrawlerEnabled: &c.Crawler.Enabled, CrawlerSitemap: &c.Crawler.Sitemap,
+		DefaultHeaders: c.Crawler.DefaultHeaders,
 	}
 	b, _ := json.Marshal(rc)
 	return string(b)

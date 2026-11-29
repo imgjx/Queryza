@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,6 +43,8 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aCrawlStop(w, r)
 	case "crawl/enqueue":
 		s.aCrawlEnqueue(w, r)
+	case "crawl/sitemap":
+		s.aCrawlSitemap(w, r)
 	case "crawl/logs":
 		s.aCrawlLogs(w, r)
 	case "docs":
@@ -76,8 +77,6 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aEmbedding(w, r)
 	case "embedding/download":
 		s.aEmbeddingDownload(w, r)
-	case "embedding/test":
-		s.aEmbeddingTest(w, r)
 	case "embedding/backfill":
 		s.aEmbeddingBackfill(w, r)
 	default:
@@ -646,6 +645,7 @@ func (s *Server) configSnapshot() map[string]interface{} {
 			"max_depth": s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
+			"sitemap": s.cfg.Crawler.Sitemap,
 		},
 		"embedding": publicEmbedding(s.cfg.GlobalEmbedding()),
 		"cluster": map[string]interface{}{
@@ -895,53 +895,28 @@ func (s *Server) aEmbeddingDownload(w http.ResponseWriter, r *http.Request) {
 		"note": "下载已在后台开始，可在本页查看进度"})
 }
 
-// aEmbeddingTest 用当前模型做一次向量化/相似度测试。
-func (s *Server) aEmbeddingTest(w http.ResponseWriter, r *http.Request) {
+// aCrawlSitemap 查看/触发 sitemap 扫描。GET 返回最近结果，POST 启动后台扫描。
+func (s *Server) aCrawlSitemap(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		sum, running := s.crawler.SitemapStats()
+		writeJSON(w, 200, map[string]interface{}{
+			"ok": true, "running": running, "enabled": s.cfg.Crawler.Sitemap, "summary": sum,
+		})
+		return
+	}
+	if !s.cfg.Crawler.Sitemap {
+		writeErr(w, 400, "sitemap 自动发现未启用，请先在系统配置中打开")
+		return
+	}
 	var body struct {
-		Text  string `json:"text"`
-		Text2 string `json:"text2"`
+		Domains []string `json:"domains"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
-		writeErr(w, 400, "请填写测试文本")
+	json.NewDecoder(r.Body).Decode(&body)
+	if !s.crawler.StartSitemapScan(body.Domains) {
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "running": true, "note": "已有扫描正在进行"})
 		return
 	}
-	if !s.indexer.Embedder().Enabled() {
-		writeErr(w, 400, "向量模型未就绪")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	start := time.Now()
-	vec, err := s.indexer.Embedder().EmbedQuery(ctx, body.Text)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	took := time.Since(start).Milliseconds()
-	var norm float64
-	preview := make([]float32, 0, 12)
-	for i, v := range vec {
-		norm += float64(v) * float64(v)
-		if i < 12 {
-			preview = append(preview, float32(math.Round(float64(v)*10000)/10000))
-		}
-	}
-	resp := map[string]interface{}{
-		"ok": true, "dim": len(vec), "took_ms": took, "preview": preview,
-		"norm":  math.Round(math.Sqrt(norm)*10000) / 10000,
-		"model": s.indexer.Embedder().Status().Model,
-	}
-	if strings.TrimSpace(body.Text2) != "" {
-		vec2, err := s.indexer.Embedder().Embed(ctx, body.Text2)
-		if err == nil && len(vec2) == len(vec) {
-			var dot float64
-			for i := range vec {
-				dot += float64(vec[i]) * float64(vec2[i])
-			}
-			resp["cosine"] = math.Round(dot*10000) / 10000
-		}
-	}
-	writeJSON(w, 200, resp)
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true, "note": "已在后台扫描 sitemap"})
 }
 
 // aEmbeddingBackfill 为历史文档补向量（后台执行，进度见 /admin/embedding）。

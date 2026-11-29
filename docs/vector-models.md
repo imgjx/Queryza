@@ -16,9 +16,9 @@ The catalog is fixed and ordered — the first entry is the default.
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | Chinese, English | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
 | 3 | `m3e` | m3e-small | 512 | mean | 100 MB | Chinese | <https://huggingface.co/moka-ai/m3e-small> |
 
-### 1. awaembdding-v1-flash — Lightweight pick
+### 1. awaembdding-v1-flash
 
-> **Lightweight pick** — 12 M parameters, 256 dimensions, fastest on CPU. The right default for a local deployment.
+12 M parameters, 256 dimensions, fastest on CPU — the default for a local deployment.
 
 - Open source: <https://huggingface.co/imgjx/awaembdding-v1-flash>
 - Architecture: Pre-LN bidirectional transformer, fused QKV, masked mean pooling, linear head, mean-centering + whitening.

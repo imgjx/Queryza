@@ -70,6 +70,9 @@ type Crawler struct {
 	concLimit atomic.Int64
 	inflight  atomic.Int64
 	maxPages  atomic.Int64
+
+	// sitemap 扫描状态（最近一次结果 + 是否在跑）
+	sm sitemapLast
 }
 
 func New(cfg *config.Config, db *store.DB, cache *store.Cache, nodeID string, proxies []string, indexer Indexer) *Crawler {
@@ -219,6 +222,16 @@ func (c *Crawler) Run(ctx context.Context) {
 	}()
 
 	c.frontier.ResetStuck(ctx, 5*time.Minute)
+
+	// 启动后先扫一遍 sitemap：种子往往只有首页，靠链接扩散会漏掉深层文章
+	if c.cfg.Crawler.Sitemap {
+		go func() {
+			sleepCtx(ctx, 3*time.Second)
+			if ctx.Err() == nil {
+				c.StartSitemapScan(nil)
+			}
+		}()
+	}
 
 	// 固定 worker 池，实际并发由 concLimit 控制，后台改配置无需重启
 	const maxWorkers = 256

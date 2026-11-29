@@ -49,6 +49,11 @@ crawler:
   per_domain_interval_ms: 400   # 同域请求最小间隔，防 429
   seed_file: seeds/seeds.json
   auto_start: false
+  # sitemap 自动发现：启动抓取后先读 robots.txt / sitemap.xml，把站点地图里的 URL 灌进队列
+  sitemap: true
+  sitemap_max_urls: 3000      # 每个域名最多入队多少条
+  sitemap_max_files: 20       # 每个域名最多读取多少个子 sitemap
+  sitemap_max_domains: 200    # 单次最多扫多少个域名
   proxy_group: ""
   default_headers:
     User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
@@ -107,7 +112,7 @@ embedding:
   dim: 256
   timeout_sec: 20
   # local：内置模型目录只有三个，顺序固定
-  #   awaembdding-v1-flash（256 维，轻量推荐）/ bge-zh-small（512 维）/ m3e（512 维）
+  #   awaembdding-v1-flash（256 维）/ bge-zh-small（512 维）/ m3e（512 维）
   models_dir: data/models
   threads: 8              # 0 = GOMAXPROCS
   endpoint: auto          # auto（先官方后镜像）| official | mirror

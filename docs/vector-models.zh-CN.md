@@ -16,9 +16,9 @@ Queryza 用两种 Provider 之一把文档转成向量，向量以 `BLOB` 存在
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | 中 / 英 | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
 | 3 | `m3e` | m3e-small | 512 | mean | 100 MB | 中文 | <https://huggingface.co/moka-ai/m3e-small> |
 
-### 1. awaembdding-v1-flash —— 轻量推荐
+### 1. awaembdding-v1-flash
 
-> **轻量推荐**：12M 参数、256 维，CPU 上最快，本地部署的默认选择。
+12M 参数、256 维，CPU 上最快，本地部署的默认选择。
 
 - 开源地址：<https://huggingface.co/imgjx/awaembdding-v1-flash>
 - 结构：Pre-LN 双向 Transformer、融合 QKV、masked mean 池化、线性 head + 去均值 + whitening。

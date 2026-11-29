@@ -2,9 +2,9 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.2.0] - 2026-11-28
+## [0.1.3] - 2026-11-29
 
-本轮加了两件事：**中英文界面**与**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容两种形态）。未发布，仅本地构建。
+本轮三件事：**中英文界面**、**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容两种形态）、**sitemap 自动发现**。未发布，仅本地构建。
 
 ### 多语言
 
@@ -21,7 +21,7 @@
 - 新增 `internal/embedding`：
   - **纯 Go 推理**，不依赖 Python / ONNX Runtime / libtorch。自研 pickle 解释器读 `model.pt` / `pytorch_model.bin`，
     自研 safetensors 解析；两套分词器（byte-level BPE、WordPiece + `BertNormalizer`），支持 `added_tokens` 与 `TemplateProcessing`。
-  - **模型目录**固定三个、顺序不变：`awaembdding-v1-flash`（256 维，**轻量推荐**）→ `bge-small-zh-v1.5`（512 维，CLS）→
+  - **模型目录**固定三个、顺序不变：`awaembdding-v1-flash`（256 维）→ `bge-small-zh-v1.5`（512 维，CLS）→
     `m3e-small`（512 维，mean）。每个模型带开源地址、体积、维度、池化方式与中英文简介。
   - **动态下载**：先探测 Hugging Face 官方，不通则自动切 `hf-mirror.com`，结果缓存 10 分钟；下载失败换源重试，
     文件 `.part` 后原子改名；权重、tokenizer、config、pooling 配置一并下载。
@@ -40,16 +40,31 @@
 - 解析集中在 `config.EmbeddingFrom(base, override)`，两条路径产出同一结构体。
 - 子节点通过**心跳响应**拿到 `override` 与 `embedding_global`，不需要读主节点库；
   主节点再以配置指纹轮询兜底。
-- 后台新增「向量模型」页：状态卡、内置模型卡片（下载 / 进度 / 已下载徽标 / 开源地址 / 红色轻量推荐 tips）、
-  节点向量状态表、向量测试（维度 / 耗时 / 前几维预览 / 模长 / 余弦）、补齐进度。
+- 后台新增「向量模型」页：状态卡、内置模型卡片（下载 / 进度 / 已下载徽标 / 开源地址）、
+  节点向量状态表、补齐进度。
 - 节点配置弹窗加 `继承全局 / 本节点独立` 分段控件；系统配置页的向量段改为可编辑（空 `api_key` 不覆盖原值）。
+
+### Sitemap 自动发现
+
+- 新增 `internal/crawler/sitemap.go`：先读 `robots.txt` 的 `Sitemap:` 声明，没有则回落 `/sitemap.xml`。
+- 支持 `<sitemapindex>` 递归（`sitemap_max_files` 限制）、`.xml.gz` 自动解压、相对地址补全。
+- 只收同站点、像正文页的 URL（过滤图片/样式/脚本/压缩包等扩展名），每域名条数上限 `sitemap_max_urls`（默认 3000）。
+- 入队优先级高于普通扩散链接、低于种子，仍走 `prepareTasks` 的分片归属判断，多节点下不会抢别人的分片。
+- 启动抓取后自动扫一遍本节点负责的域名；后台「任务控制」新增面板与「扫描 sitemap」按钮，展示域名 / 文件 / 发现 / 入队 / 跳过 / 失败 / 耗时。
+- 新增配置：`crawler.sitemap`、`crawler.sitemap_max_urls`、`crawler.sitemap_max_files`、`crawler.sitemap_max_domains`，后台系统配置里可开关。
+
+### 调整
+
+- 版本号定为 **0.1.3**（原计划的 0.2.0 未发布，直接并入此版）。
+- 去掉模型卡片上的「轻量推荐」红色标识。
+- 移除后台「向量测试」面板与 `/admin/embedding/test` 接口，向量页只保留状态、模型下载与补齐。
 
 ### 修复
 
 - `SearchConfig` / `LimitsConfig` 补 `json` tag，修后台数字输入框显示为空。
 - 修 `Manager.loadLocal` 持锁调用 `RLock` 导致的全站挂死。
 - 修 BERT 前向把 awa 的 Pre-LN 结构照搬过去导致的向量偏差（cos 0.67 → 1.0000000）。
-- 修模型卡片上「已下载」徽标与红色 tips 挤在一行重叠。
+- 修模型卡片上「已下载」徽标与模型名挤在一行重叠。
 
 ## [0.1.2] - 2026-11-27
 

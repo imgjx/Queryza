@@ -2,7 +2,7 @@
 
 A distributed full-text search engine that exposes a single HTTP API. Go for the service, C++ for the ranking algorithms, MySQL + Redis for storage, Vue 3 for the admin console.
 
-Current version **v0.2.0**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+Current version **v0.1.3**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
 [简体中文](README.zh-CN.md)
 
@@ -76,7 +76,7 @@ Three built-in models, fixed order — the first one is the default:
 
 | # | Model | Dim | Size | Pooling | Languages | Open-source |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` **〔Lightweight pick〕** | 256 | 48 MB | mean | zh (multilingual incidental) | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | zh (multilingual incidental) | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | zh / en | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
 | 3 | `m3e-small` | 512 | 100 MB | mean | zh | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
 
@@ -135,6 +135,17 @@ Adding a site is one entry in `internal/crawler/ruleset.go`:
     Title:   []string{"h1"}, MinLen: 150},
 ```
 
+## Sitemap discovery
+
+A seed usually gives you one homepage. A sitemap gives you every article at once, so the crawler looks for one before it starts following links:
+
+1. read `robots.txt` and take every `Sitemap:` line (relative URLs resolved);
+2. if there is none, try `/sitemap.xml`;
+3. follow `<sitemapindex>` children (up to `sitemap_max_files`, `.xml.gz` handled);
+4. keep same-site, HTML-looking URLs, cap each domain at `sitemap_max_urls`, and enqueue them above ordinary discovered links.
+
+The scan runs once when a crawl starts (`crawler.sitemap: true`) and can be triggered by hand from **Crawl → Scan sitemaps**. That panel also shows the last result: domains, files, URLs found, queued, skipped, errors and elapsed time.
+
 ## Layout
 
 ```
@@ -168,8 +179,8 @@ configs/config.yaml   system configuration
 Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.2.0-linux-amd64.tar.gz
-cd queryza-0.2.0-linux-amd64
+tar -xzf queryza-0.1.3-linux-amd64.tar.gz
+cd queryza-0.1.3-linux-amd64
 
 # prepare dependencies: MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -219,7 +230,7 @@ Open the `http://127.0.0.1:8080/qz-xxxxxxxx` path printed by the terminal. From 
 - browse the document library, grouped by node, paginated server-side
 - assign domains (weight-balanced, big-domain sharding, manual shard re-assignment)
 - create API keys (quota / QPS / result limit)
-- inspect and tune the vector model stack
+- inspect, download and switch vector models
 - edit ranking weights and crawler settings
 
 The console speaks **English and Chinese**: the switcher sits in the top-left of the sidebar (and top-right of the login page), and the initial language follows the browser — anything that is not Chinese opens in English.
@@ -313,6 +324,8 @@ The first start exchanges the token for a key and writes it to `data/node_identi
 | `crawler.default_headers` | global default request headers; `nodes.<id>.headers` overrides per node |
 | `crawler.proxy_group` | proxy group name; the list lives in `system_config.proxy_groups` (JSON) |
 | `crawler.block_domains` | blacklist, applies in both modes |
+| `crawler.sitemap` | discover sitemaps when a crawl starts |
+| `crawler.sitemap_max_urls` | per-domain URL cap for sitemap imports (default 3000) |
 | `search.*` | BM25 parameters, per-channel weights, freshness and spam penalties |
 | `embedding.provider` | `local` (built-in model, this node) or `openai` (compatible endpoint, shareable) |
 | `embedding.models_dir` | where local models are stored (default `data/models`) |

@@ -200,7 +200,6 @@ tbody tr:last-child td{border-bottom:none}
 .brand-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:20px 16px 16px}
 .brand-row .brand{padding:0}
 .login-lang{position:fixed;top:18px;right:22px;z-index:5}
-.badge.red{background:#fef2f2;color:#dc2626}
 .model-card{position:relative;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;transition:.16s}
 .model-card .mc-st{position:absolute;top:13px;right:13px}
 .model-card .mc-desc{flex:1}
@@ -481,6 +480,9 @@ tbody tr:last-child td{border-bottom:none}
         <section v-if="page==='crawl'">
           <div class="page-head"><div><h2>任务控制</h2><p>启动、停止抓取并查看队列状态</p></div>
             <div class="row">
+              <button class="btn" @click="scanSitemap" :disabled="sitemap.running || !sitemap.enabled">
+                <span v-if="sitemap.running" class="spin" style="border-color:#cbd5e1;border-top-color:#6366f1"></span>{{ sitemap.running?'扫描中…':'扫描 sitemap' }}
+              </button>
               <button class="btn primary" @click="startCrawl" :disabled="crawl.running">启动抓取</button>
               <button class="btn danger" @click="stopCrawl" :disabled="!crawl.running">停止</button>
             </div>
@@ -504,6 +506,23 @@ tbody tr:last-child td{border-bottom:none}
               <div class="field"><label>URL（每行一个）</label><textarea class="input" rows="4" v-model="enqueueText" placeholder="https://…"></textarea></div>
               <button class="btn primary" @click="doEnqueue">加入队列</button>
             </div></div>
+          </div>
+
+          <div class="panel" style="margin-top:16px">
+            <div class="panel-head"><h3>站点地图（sitemap）</h3>
+              <span class="sub">{{ sitemap.enabled?'启动抓取后自动扫描本节点负责的域名；也可手动触发':'已在系统配置中关闭' }}</span></div>
+            <div class="panel-body">
+              <div class="kv" v-if="sitemap.summary && sitemap.summary.at">
+                <dt>最近扫描</dt><dd>{{ sitemap.summary.at }}</dd>
+                <dt>域名 / 文件</dt><dd class="mono">{{ sitemap.summary.domains }} / {{ sitemap.summary.files }}</dd>
+                <dt>发现 URL</dt><dd class="mono">{{ fmt(sitemap.summary.found) }}</dd>
+                <dt>已入队</dt><dd class="mono">{{ fmt(sitemap.summary.queued) }}</dd>
+                <dt>跳过 / 失败</dt><dd class="mono">{{ fmt(sitemap.summary.skipped) }} / {{ fmt(sitemap.summary.errors) }}</dd>
+                <dt>耗时</dt><dd class="mono">{{ sitemap.summary.took_ms }}ms</dd>
+              </div>
+              <div v-else class="empty" style="padding:18px 0 10px">还没有扫描记录</div>
+              <p class="muted" style="font-size:12px;margin:10px 0 0">先读 robots.txt 里的 Sitemap 声明，没有再试 /sitemap.xml；支持 sitemapindex 递归与 .xml.gz，只收同站点、像正文页的 URL，并对每个域名的入库条数设上限；已抓过的 URL 自动去重，不会重复入队。</p>
+            </div>
           </div>
         </section>
 
@@ -740,9 +759,6 @@ tbody tr:last-child td{border-bottom:none}
                     <b style="font-size:14.5px">{{ m.spec.name }}</b>
                   </div>
                   <span class="badge mc-st" :class="m.downloaded?'ok':'gray'">{{ m.downloaded?'已下载':'未下载' }}</span>
-                  <div style="min-height:22px;margin:5px 0 2px">
-                    <span class="badge red" v-if="m.spec.tip">{{ isEN()?m.spec.tip_en:m.spec.tip }}</span>
-                  </div>
                   <p class="muted mc-desc" style="font-size:12.5px;line-height:1.65;min-height:42px;margin:9px 0 10px">{{ isEN()?m.spec.desc_en:m.spec.desc }}</p>
                   <div class="row" style="gap:14px">
                     <span class="dim"><b>{{ m.spec.dim }}</b> 维</span>
@@ -771,51 +787,24 @@ tbody tr:last-child td{border-bottom:none}
             </div>
           </div>
 
-          <div class="grid" style="grid-template-columns:1.25fr 1fr">
-            <div class="panel">
-              <div class="panel-head"><h3>节点向量状态</h3><span class="sub">每个节点独立上报，点「节点 → 独立配置」可单独设置</span></div>
-              <div class="panel-body" style="padding:0">
-                <table>
-                  <thead><tr><th>节点</th><th>状态</th><th>模型</th><th>维度</th><th>线程</th><th>说明</th></tr></thead>
-                  <tbody>
-                    <tr v-for="n in embeddingData.nodes" :key="n.node_id">
-                      <td style="white-space:nowrap"><b>{{ n.name || n.node_id }}</b><div class="muted" style="font-size:11px"><span class="mono">{{ n.node_id }}</span><span v-if="n.is_self"> · 本节点</span></div></td>
-                      <td><span class="badge" :class="embStateClass(n.embedding.state)">{{ embStateText(n.embedding.state) }}</span></td>
-                      <td class="mono" style="font-size:11px;line-height:1.35">{{ n.embedding.model_name || n.embedding.model || '—' }}</td>
-                      <td class="mono">{{ n.embedding.dim || '—' }}</td>
-                      <td class="mono">{{ n.embedding.threads || '—' }}</td>
-                      <td class="muted" style="font-size:12px;max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
-                          :title="n.embedding.error || n.embedding.message || (n.status==='online'?'':'节点离线')">{{ n.embedding.error || (n.embedding.state==='ready' ? '' : (n.embedding.message || (n.status==='online'?'':'节点离线'))) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-                <div v-if="!embeddingData.nodes || !embeddingData.nodes.length" class="empty">暂无节点</div>
-              </div>
-            </div>
-
-            <div class="panel">
-              <div class="panel-head"><h3>向量测试</h3><span class="sub">用当前模型实测维度、耗时与相似度</span></div>
-              <div class="panel-body">
-                <div class="field"><label>文本 A（按查询方式编码）</label>
-                  <input class="input" v-model="embText1" placeholder="例如：人工智能大模型"></div>
-                <div class="field"><label>文本 B（可选，计算余弦相似度）</label>
-                  <input class="input" v-model="embText2" placeholder="例如：AI 大语言模型"></div>
-                <div class="row" style="justify-content:space-between">
-                  <span class="muted" style="font-size:12px">缓存命中 {{ fmt(embeddingData.status.cache_hit) }} / 未命中 {{ fmt(embeddingData.status.cache_miss) }}</span>
-                  <button class="btn primary sm" @click="runEmbTest" :disabled="embTesting">
-                    <span v-if="embTesting" class="spin"></span>{{ embTesting?'计算中…':'开始测试' }}
-                  </button>
-                </div>
-                <div v-if="embTest" style="margin-top:14px">
-                  <div class="row" style="gap:18px;font-size:12.5px;margin-bottom:10px">
-                    <span>维度 <b class="mono">{{ embTest.dim }}</b></span>
-                    <span>耗时 <b class="mono">{{ embTest.took_ms }}ms</b></span>
-                    <span v-if="embTest.cosine!==undefined">相似度 <b class="mono" :style="{color:embTest.cosine>0.6?'#059669':'#d97706'}">{{ embTest.cosine }}</b></span>
-                  </div>
-                  <div class="emb-vec">[{{ (embTest.preview||[]).join(', ') }}, …]</div>
-                </div>
-                <div v-else class="empty" style="padding:26px 0 8px">选择一段文本，看看它被编码成什么</div>
-              </div>
+          <div class="panel">
+            <div class="panel-head"><h3>节点向量状态</h3><span class="sub">每个节点独立上报，点「节点 → 独立配置」可单独设置</span></div>
+            <div class="panel-body" style="padding:0">
+              <table>
+                <thead><tr><th>节点</th><th>状态</th><th>模型</th><th>维度</th><th>线程</th><th>说明</th></tr></thead>
+                <tbody>
+                  <tr v-for="n in embeddingData.nodes" :key="n.node_id">
+                    <td style="white-space:nowrap"><b>{{ n.name || n.node_id }}</b><div class="muted" style="font-size:11px"><span class="mono">{{ n.node_id }}</span><span v-if="n.is_self"> · 本节点</span></div></td>
+                    <td><span class="badge" :class="embStateClass(n.embedding.state)">{{ embStateText(n.embedding.state) }}</span></td>
+                    <td class="mono" style="font-size:11px;line-height:1.35">{{ n.embedding.model_name || n.embedding.model || '—' }}</td>
+                    <td class="mono">{{ n.embedding.dim || '—' }}</td>
+                    <td class="mono">{{ n.embedding.threads || '—' }}</td>
+                    <td class="muted" style="font-size:12px;max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+                        :title="n.embedding.error || n.embedding.message || (n.status==='online'?'':'节点离线')">{{ n.embedding.error || (n.embedding.state==='ready' ? '' : (n.embedding.message || (n.status==='online'?'':'节点离线'))) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-if="!embeddingData.nodes || !embeddingData.nodes.length" class="empty">暂无节点</div>
             </div>
           </div>
 
@@ -893,6 +882,7 @@ tbody tr:last-child td{border-bottom:none}
                 <div class="field" style="flex:1"><label>Redis 最大文档数</label><input class="input" type="number" v-model.number="config.limits.max_redis_docs"></div>
               </div>
               <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.respect_robots"> 遵循 robots.txt</label>
+              <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.sitemap"> 自动扫描 sitemap（启动抓取时发现站点地图里的 URL）</label>
             </div></div>
 
             <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>请求头</h3><span class="sub">全局默认，节点可覆盖</span></div>
@@ -1032,7 +1022,7 @@ tbody tr:last-child td{border-bottom:none}
           <div class="field"><label>内置模型</label>
             <select class="input" v-model="nodeCfgForm.embModel">
               <option v-for="m in nodeCfgModels" :key="m.spec.id" :value="m.spec.id">
-                {{ m.spec.name }} · {{ m.spec.dim }} 维 · {{ m.spec.size_mb }}MB{{ m.downloaded?' · 已下载':'' }}{{ m.spec.tip?' · '+m.spec.tip:'' }}
+                {{ m.spec.name }} · {{ m.spec.dim }} 维 · {{ m.spec.size_mb }}MB{{ m.downloaded?' · 已下载':'' }}
               </option>
             </select>
           </div>
@@ -1317,6 +1307,23 @@ const I18N = (function(){
   "如：生产环境 / 测试": "e.g. production / test",
   "启动、停止抓取并查看队列状态": "Start/stop crawling and inspect the queue",
   "手动入队": "Manual enqueue",
+  "站点地图（sitemap）": "Sitemaps",
+  "启动抓取后自动扫描本节点负责的域名；也可手动触发": "Scanned automatically for the domains this node owns when crawling starts; can also be triggered manually",
+  "已在系统配置中关闭": "Disabled in Configuration",
+  "扫描 sitemap": "Scan sitemaps",
+  "扫描中…": "Scanning…",
+  "最近扫描": "Last scan",
+  "域名 / 文件": "Domains / files",
+  "发现 URL": "URLs found",
+  "已入队": "Queued",
+  "跳过 / 失败": "Skipped / errors",
+  "还没有扫描记录": "No scan yet",
+  "先读 robots.txt 里的 Sitemap 声明，没有再试 /sitemap.xml；支持 sitemapindex 递归与 .xml.gz，只收同站点、像正文页的 URL，并对每个域名的入库条数设上限；已抓过的 URL 自动去重，不会重复入队。": "Reads the Sitemap entries in robots.txt first, falls back to /sitemap.xml, follows sitemapindex recursion and .xml.gz, keeps only same-site HTML-looking URLs with a per-domain cap, and skips URLs already in the queue.",
+  "自动扫描 sitemap（启动抓取时发现站点地图里的 URL）": "Auto-discover sitemaps (fetch sitemap URLs when crawling starts)",
+  "已在后台扫描 sitemap": "Sitemap scan started in the background",
+  "已有扫描正在进行": "A scan is already running",
+  "sitemap 自动发现未启用，请先在系统配置中打开": "Sitemap discovery is off — enable it in Configuration first",
+  "已开始扫描 sitemap": "Sitemap scan started",
   "加入队列": "Enqueue",
   "队列统计": "Queue stats",
   "待处理": "Pending",
@@ -1482,17 +1489,8 @@ const I18N = (function(){
   "每个节点独立上报，点「节点 → 独立配置」可单独设置": "Reported by each node. Use Nodes → Custom config to change it.",
   "说明": "Notes",
   "节点离线": "Node offline",
-  "向量测试": "Vector test",
-  "用当前模型实测维度、耗时与相似度": "Measure dimensions, latency and similarity with the active model",
-  "文本 A（按查询方式编码）": "Text A (encoded as a query)",
-  "文本 B（可选，计算余弦相似度）": "Text B (optional, cosine similarity)",
-  "例如：人工智能大模型": "e.g. artificial intelligence models",
-  "例如：AI 大语言模型": "e.g. AI large language models",
   "缓存命中": "Cache hits",
   "未命中": "misses",
-  "开始测试": "Run test",
-  "计算中…": "Computing…",
-  "选择一段文本，看看它被编码成什么": "Enter some text to see how it is encoded",
   "历史向量补齐": "Vector backfill",
   "进行中": "Running",
   "已结束": "Finished",
@@ -1697,6 +1695,7 @@ createApp({
     const seeds = ref([]);
     const hot = ref([]);
     const crawl = ref({stats:{}, queue:{}});
+    const sitemap = ref({ running:false, enabled:true, summary:{}, max_urls:3000 });
     const logs = ref([]);
     const nodes = ref([]);
     const nodeMeta = ref({replica_factor:1, require_auth:true, self_id:'', join_bases:[]});
@@ -1741,13 +1740,7 @@ createApp({
     document.title = lang.value === 'en' ? 'Queryza · Search Console' : 'Queryza · 搜索控制台';
     const embeddingData = ref({status:{}, models:[], nodes:[], global:{}, docs_total:0, docs_embedded:0, backfill:{}});
     const embLoading = ref(false);
-    const embTesting = ref(false);
     const embBusyBackfill = ref(false);
-    const embTest = ref(null);
-    const embText1 = ref((localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en')) === 'en'
-      ? 'artificial intelligence model' : '人工智能大模型');
-    const embText2 = ref((localStorage.getItem('qz_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en')) === 'en'
-      ? 'AI large language model' : 'AI 大语言模型');
     const embBusy = reactive({});
     const nodeCfgModels = ref([]);
     const nodeCfgStatus = ref({});
@@ -1809,7 +1802,7 @@ createApp({
         else if(k==='docs') await loadDocs(1);
         else if(k==='seeds') seeds.value = (await api('/admin/seeds')).seeds || [];
         else if(k==='hot') hot.value = (await api('/admin/hot')).hot || [];
-        else if(k==='crawl') crawl.value = await api('/admin/crawl/stats');
+        else if(k==='crawl'){ crawl.value = await api('/admin/crawl/stats'); await loadSitemap(); }
         else if(k==='crawlLogs') await loadLogs();
         else if(k==='nodes') await loadNodes();
         else if(k==='assign') await loadAssign();
@@ -1888,16 +1881,6 @@ createApp({
         toast(r.note || '下载已在后台开始');
         setTimeout(()=>loadEmbedding(true), 1200);
       }catch(e){ toast(e.message,'err'); delete embBusy[id]; }
-    }
-    async function runEmbTest(){
-      if(!embText1.value.trim()){ toast('请填写文本 A','err'); return; }
-      embTesting.value = true;
-      try{
-        const r = await api('/admin/embedding/test',{method:'POST',
-          body:JSON.stringify({text:embText1.value, text2:embText2.value})});
-        embTest.value = r;
-      }catch(e){ toast(e.message,'err'); }
-      finally{ embTesting.value = false; }
     }
     async function backfillEmb(){
       embBusyBackfill.value = true;
@@ -2072,6 +2055,20 @@ createApp({
       try{ await api('/admin/crawl/stop',{method:'POST',body:'{}'}); toast('抓取已停止'); await refreshAll(); }
       catch(e){ toast(e.message,'err'); }
     }
+    async function loadSitemap(){
+      try{
+        const r = await api('/admin/crawl/sitemap');
+        sitemap.value = Object.assign({ max_urls:3000 }, r, { summary: r.summary || {} });
+        if(r.running) setTimeout(loadSitemap, 3000);
+      }catch(e){ }
+    }
+    async function scanSitemap(){
+      try{
+        const r = await api('/admin/crawl/sitemap',{method:'POST'});
+        toast(r.note || '已开始扫描 sitemap');
+        if(r.running || r.started){ sitemap.value = Object.assign({}, sitemap.value, { running:true }); setTimeout(loadSitemap, 1500); }
+      }catch(e){ toast(e.message,'err'); }
+    }
     async function doEnqueue(){
       const urls = enqueueText.value.split('\n').map(s=>s.trim()).filter(Boolean);
       if(!urls.length){ toast('请输入 URL','err'); return; }
@@ -2129,6 +2126,7 @@ createApp({
         if(!emb.api_key) delete emb.api_key;
         const payload = { search: config.value.search, limits: config.value.limits,
           crawler_mode: config.value.crawler.mode, proxy_group: config.value.crawler.proxy_group,
+          crawler_sitemap: !!config.value.crawler.sitemap,
           default_headers: config.value.crawler.default_headers, embedding: emb };
         const r = await api('/admin/config',{method:'PUT',body:JSON.stringify(payload)});
         toast(r.note || '已保存');
@@ -2177,11 +2175,11 @@ createApp({
       nodeMeta, showNodeModal, joinCmd, nodeForm, rules, ruleQuery, filteredRules,
       showNodeCfg, nodeCfgDefaults, nodeCfgForm, nodeCfg, openNodeCfg, saveNodeCfg,
       ICONS, menu, crumb, queuePct, lang, setLang, isEN,
-      embeddingData, embLoading, embTesting, embBusy, embBusyBackfill, embTest, embText1, embText2,
-      embCoverage, embBackfillPct, loadEmbedding, downloadModel, runEmbTest, backfillEmb,
+      embeddingData, embLoading, embBusy, embBusyBackfill,
+      embCoverage, embBackfillPct, loadEmbedding, downloadModel, backfillEmb,
       embStateText, embStateClass, nodeEmb, nodeCfgModels, nodeCfgStatus, nodeCfgEmbGlobal,
       doLogin, logout, go, refreshAll, loadDocs, loadLogs, loadNodes, loadAssign, loadQLogs,
-      startCrawl, stopCrawl, doEnqueue, createSeed, doSearch, saveConfig, addHeader,
+      startCrawl, stopCrawl, doEnqueue, sitemap, scanSitemap, createSeed, doSearch, saveConfig, addHeader,
       loadRules, openNodeModal, closeNodeModal, createNode, resetNode, delNode, setNodeWeight, copyCmd,
       createKey, toggleKey, delKey, closeKeyModal, copyKey, fmt, fmtTime };
   }

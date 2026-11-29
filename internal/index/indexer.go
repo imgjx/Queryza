@@ -354,6 +354,8 @@ func (ix *Indexer) BackfillEmbeddings(ctx context.Context, limit int) (int, erro
 		}
 		rows.Close()
 		if len(items) == 0 {
+			// 没有待补的文档：把总量对齐成实际处理量，避免后台出现「0 / 2000」
+			ix.bfTotal.Store(int64(done))
 			return done, nil
 		}
 		texts := make([]string, len(items))

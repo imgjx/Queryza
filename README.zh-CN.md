@@ -2,7 +2,7 @@
 
 分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序 Go，检索算法 C++，存储 MySQL + Redis，管理后台 Vue 3。
 
-当前版本 **v0.2.0**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.1.3**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
 [English](README.md) | 简体中文
 
@@ -76,7 +76,7 @@ query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN�
 
 | # | 模型 | 维度 | 体积 | 池化 | 语言 | 开源地址 |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` **〔轻量推荐〕** | 256 | 48 MB | mean | 中文为主（其他语言能力弱） | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | 中文为主（其他语言能力弱） | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | 中 / 英 | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
 | 3 | `m3e-small` | 512 | 100 MB | mean | 中文 | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
 
@@ -137,6 +137,18 @@ nodes:
     Title:   []string{"h1"}, MinLen: 150},
 ```
 
+## Sitemap 自动发现
+
+种子站点通常只给了首页，而 sitemap 能一次拿到全站文章。抓取开始前会先找站点地图：
+
+1. 读 `robots.txt`，取所有 `Sitemap:` 声明（相对地址会补全）；
+2. 没有声明就试 `/sitemap.xml`；
+3. 遇到 `<sitemapindex>` 递归取子地图（最多 `sitemap_max_files` 个，支持 `.xml.gz`）；
+4. 只收同站点、像正文页的 URL，每域名上限 `sitemap_max_urls`，入队优先级高于普通扩散链接。
+
+`crawler.sitemap: true` 时，每次启动抓取会自动扫一遍；也可以在后台「任务控制 → 扫描 sitemap」手动触发。
+同一块面板会显示最近一次结果：域名、文件数、发现 URL、已入队、跳过、失败与耗时。
+
 ## 目录
 
 ```
@@ -170,8 +182,8 @@ configs/config.yaml   系统配置
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.2.0-linux-amd64.tar.gz
-cd queryza-0.2.0-linux-amd64
+tar -xzf queryza-0.1.3-linux-amd64.tar.gz
+cd queryza-0.1.3-linux-amd64
 
 # 准备依赖：MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -223,7 +235,7 @@ make dist          # 生成 dist/queryza-<version>-linux-amd64.tar.gz
 - 文档库（按节点分组查看，服务端分页，不会一次拉全量）
 - 域名分配（按权重均衡、大域名分片、手动改派分片主副本）
 - 创建 API 密钥（配额/QPS/结果上限）
-- 查看与调整向量模型（下载、切换、测试、补齐历史文档）
+- 查看与调整向量模型（下载、切换、补齐历史文档）
 - 修改检索权重与抓取配置
 
 后台是中英双语：切换按钮在侧栏左上角（登录页在右上角），首次打开按浏览器语言自动选择，非中文一律英文。
@@ -325,6 +337,8 @@ curl -H "X-API-Key: qz_xxx" "http://127.0.0.1:8080/api/v1/suggest?q=数据"
 | `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖 |
 | `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON） |
 | `crawler.block_domains` | 黑名单，两种模式均生效 |
+| `crawler.sitemap` | 启动抓取时自动扫描 sitemap |
+| `crawler.sitemap_max_urls` | 站点地图导入的每域名条数上限，默认 3000 |
 | `search.*` | BM25 参数、各路权重、时效与作弊惩罚 |
 | `embedding.provider` | `local`（本节点内置模型）或 `openai`（兼容接口，可多节点共用） |
 | `embedding.models_dir` | 本地模型存放目录，默认 `data/models` |
