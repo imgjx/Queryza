@@ -233,6 +233,10 @@ func main() {
 				log.Printf("加载种子失败: %v", err)
 				return
 			}
+			// 从发现域名池恢复：抓过的站点继续抓，不回到原始种子重来
+			if n := cr.LoadDiscovered(ctx); n > 0 {
+				log.Printf("发现域名池补种入队 %d 条", n)
+			}
 			cr.Run(ctx)
 		}()
 	}

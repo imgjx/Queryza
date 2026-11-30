@@ -48,6 +48,17 @@ type InternalDocsResp struct {
 	TopDomains []store.DomainCount `json:"top_domains"`
 }
 
+// InternalLogsReq 主节点向子节点拉取抓取日志；数据只存在节点本地，主节点不落副本。
+type InternalLogsReq struct {
+	Limit int `json:"limit"`
+}
+
+type InternalLogsResp struct {
+	OK   bool             `json:"ok"`
+	Err  string           `json:"err"`
+	Logs []store.CrawlLog `json:"logs"`
+}
+
 type InternalSearchResp struct {
 	OK     bool           `json:"ok"`
 	Err    string         `json:"err"`
@@ -797,6 +808,50 @@ func (m *Master) NodeDocs(ctx context.Context, nodeID string, q store.DocQuery) 
 	return &ir, nil
 }
 
+// NodeLogs 按节点实时拉取抓取日志。为本节点则查本地库，其他节点走
+// /internal/logs 远程拉取——日志只存在各节点本地，主节点不保存副本。
+func (m *Master) NodeLogs(ctx context.Context, nodeID string, limit int) ([]store.CrawlLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 120
+	}
+	if nodeID == "" || nodeID == m.cfg.Cluster.NodeID {
+		return m.db.RecentCrawlLogs(ctx, limit)
+	}
+	m.mu.RLock()
+	node := m.nodes[nodeID]
+	m.mu.RUnlock()
+	if node == nil {
+		return nil, errors.New("节点不存在")
+	}
+	if node.Secret == "" {
+		return nil, errors.New("节点未持有密钥")
+	}
+	body, _ := json.Marshal(InternalLogsReq{Limit: limit})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(node.Addr, "/internal/logs"), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	SignRequest(req, m.cfg.Cluster.Secret, m.cfg.Cluster.NodeID, body)
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("节点返回 %d", resp.StatusCode)
+	}
+	var ir InternalLogsResp
+	if err := json.Unmarshal(b, &ir); err != nil {
+		return nil, err
+	}
+	if !ir.OK {
+		return nil, fmt.Errorf("节点错误: %s", ir.Err)
+	}
+	return ir.Logs, nil
+}
+
 // sliceResult 从已按分数排序的结果里切出第 N 页（本地路径用）。
 func sliceResult(r *search.Result, topK, offset int) *search.Result {
 	if r == nil {
@@ -998,6 +1053,10 @@ func (m *Master) StartMaintenance(ctx context.Context) {
 			m.Promote()
 			// 每 6 个心跳做一次再均衡：太频繁会在节点间来回搬分片
 			if tick%6 == 0 {
+				// 先把达到文档上限的节点整节点卸载，再做整体均衡
+				if n := m.DrainFullNodes(); n > 0 {
+					log.Printf("满节点卸载：迁移 %d 个分片", n)
+				}
 				if n := m.Rebalance(); n > 0 {
 					log.Printf("分配再均衡：迁移 %d 个分片", n)
 				}

@@ -2,7 +2,7 @@
 
 A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels**, MySQL + Redis for storage, Vue 3 for the admin console.
 
-Current version **v0.1.3**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+Current version **v0.1.4**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
 [简体中文](README.zh-CN.md)
 
@@ -167,6 +167,14 @@ A seed usually gives you one homepage. A sitemap gives you every article at once
 
 The scan runs when a crawl starts (`crawler.sitemap: true`) and is re-run automatically every 10 minutes while the crawler is resident, so newly published articles keep flowing in; it can also be triggered by hand from **Crawl → Scan sitemaps**. That panel also shows the last result: domains, files, URLs found, queued, skipped, errors and elapsed time.
 
+## Discovered domain pool
+
+`seeds.json` is only the starting point. Every new domain found while following links is recorded in `discovered_domains` (domain, source site, discovering node, doc count, status, first/last seen), so a restart continues from what has already been discovered instead of re-crawling the original seeds from scratch.
+
+- `LoadSeeds` enqueues **only newly inserted seeds**; existing seeds are not re-queued on every start or re-seed cycle.
+- On startup, `LoadDiscovered` re-seeds from the pool: it scans each domain's sitemap first and falls back to the site root, so crawling resumes where it left off.
+- The pool is scheduler metadata held by the master and is visible per node in **Seed sites → Discovered domains**.
+
 ## Layout
 
 ```
@@ -200,8 +208,8 @@ configs/config.yaml   system configuration
 Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.1.3-linux-amd64.tar.gz
-cd queryza-0.1.3-linux-amd64
+tar -xzf queryza-0.1.4-linux-amd64.tar.gz
+cd queryza-0.1.4-linux-amd64
 
 # prepare dependencies: MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -373,6 +381,15 @@ The first start exchanges the token for a key and writes it to `data/node_identi
 
 A domain starts with one shard. Every node reports the document count of the domains it holds (once a minute); when a domain exceeds that node's `shard_docs` capacity, the master raises the shard count to `ceil(docs / shard_docs)` (capped at 16) and hands the new shards to other nodes. Documents already stored stay where they are — new URLs are routed by `hash(url) % shards` at enqueue time. Capacity is per node: `nodes.<id>.shard_docs` overrides `cluster.shard_docs_per_node`.
 
+### Node capacity and draining
+
+`limits.max_docs_per_node` (default 10000, overridable per node) is the per-node document ceiling. Once a node's reported doc count reaches it, the node is marked full:
+
+- `pickNode` stops assigning new domains/shards to it, and `Rebalance` never moves shards onto it;
+- `DrainFullNodes` (in the maintenance loop) moves every primary route it owns to other online, non-full nodes, weighted evenly; the old node is demoted to a read-only replica and stops taking new work.
+
+Content lists (documents, crawl logs) are pulled from the owning node on demand via `/internal/docs` and `/internal/logs` — the master stores no document or log copies, it only schedules.
+
 ## Configuration highlights
 
 | Key | Meaning |
@@ -392,6 +409,7 @@ A domain starts with one shard. Every node reports the document count of the dom
 | `embedding.auto_backfill` | embed historical documents once the model is ready |
 | `embedding.batch_size` | documents per embedding batch (default 8) |
 | `limits.max_db_docs_per_node` | maximum documents per node |
+| `limits.max_docs_per_node` | per-node document ceiling; reaching it drains the node onto others (default 10000) |
 | `limits.max_redis_docs` | Redis hot data cap |
 | `cluster.replica_factor` | replicas per domain, 1 means single copy |
 | `cluster.master_addrs` | master address list, failover in order |

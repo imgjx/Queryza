@@ -2,7 +2,7 @@
 
 分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++，存储 MySQL + Redis，管理后台 Vue 3。
 
-当前版本 **v0.1.3**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.1.4**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
 [English](README.md) | 简体中文
 
@@ -170,6 +170,16 @@ nodes:
 `crawler.sitemap: true` 时抓取启动会自动扫一遍；常驻模式下每 10 分钟自动重扫，新发布的文章会持续进库；也可以在后台「任务控制 → 扫描 sitemap」手动触发。
 同一块面板会显示最近一次结果：域名、文件数、发现 URL、已入队、跳过、失败与耗时。
 
+## 发现域名池
+
+`seeds.json` 只是起点。抓取时从页面链接里发现的新域名会自动登记到 `discovered_domains`（域名、来源站点、发现节点、文档数、状态、首见/末见时间），重启后从已发现的站点继续，而不是回到原始种子重爬。
+
+- `LoadSeeds` **只对本次新插入的种子入队**，已存在的种子不再每次启动/补种都重排。
+- 启动时 `LoadDiscovered` 从池里补种：优先扫这些域名的 sitemap 找内容页，兜底入队站点根地址。
+- 池是调度元数据，由主节点持有，后台「种子站点 → 发现域名池」按节点展示。
+
+## 布局
+
 ## 目录
 
 ```
@@ -203,8 +213,8 @@ configs/config.yaml   系统配置
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.1.3-linux-amd64.tar.gz
-cd queryza-0.1.3-linux-amd64
+tar -xzf queryza-0.1.4-linux-amd64.tar.gz
+cd queryza-0.1.4-linux-amd64
 
 # 准备依赖：MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -386,6 +396,15 @@ curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
 
 每个域名默认一个分片。各节点每分钟上报一次本库各域名的文档量；某域名超过该节点的 `shard_docs` 容量时，主节点把分片数提到 `ceil(文档数 / 容量)`（上限 16），并把新分片分给其它节点。已入库的文档不迁移，新 URL 在入队时按 `hash(url) % 分片数` 落位。容量按节点生效：`nodes.<id>.shard_docs` 覆盖 `cluster.shard_docs_per_node`。
 
+### 单节点上限与整节点卸载
+
+`limits.max_docs_per_node`（默认 10000，可按节点覆盖）是单节点文档总数上限。节点上报的文档数达到即判「满」：
+
+- `pickNode` 不再给它派新域名/分片，`Rebalance` 也不会把分片往满节点上搬；
+- 维护循环里的 `DrainFullNodes` 把它名下全部主副本按其他在线未满节点的权重均分迁走，原节点降为只读副本，不再接新活。
+
+内容型列表（文档、抓取日志）由主节点按需通过 `/internal/docs`、`/internal/logs` 向对应节点实时拉取，主节点不存文档/日志副本，只做调度。
+
 ## 配置要点
 
 | 配置 | 说明 |
@@ -405,6 +424,7 @@ curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
 | `embedding.auto_backfill` | 模型就绪后自动补齐历史文档向量 |
 | `embedding.batch_size` | 向量化批大小，默认 8 |
 | `limits.max_db_docs_per_node` | 单节点最大文档数 |
+| `limits.max_docs_per_node` | 单节点文档总数上限，达到即整节点卸载（默认 10000） |
 | `limits.max_redis_docs` | Redis 热数据上限 |
 | `cluster.replica_factor` | 每个域名的副本数，1 为单副本 |
 | `cluster.master_addrs` | 主节点地址表，按顺序故障切换 |

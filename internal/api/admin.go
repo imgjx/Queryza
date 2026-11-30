@@ -35,6 +35,8 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aRules(w, r)
 	case "seeds":
 		s.aSeeds(w, r)
+	case "discovered":
+		s.aDiscovered(w, r)
 	case "crawl/stats":
 		s.aCrawlStats(w, r)
 	case "crawl/start":
@@ -281,13 +283,14 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 				"per_domain_interval_ms": s.cfg.Crawler.PerDomainIntervalMS,
 				"max_pages_per_run":      s.cfg.Crawler.MaxPagesPerRun,
 				"max_db_docs":            s.cfg.Limits.MaxDBDocsPerNode,
+				"max_docs_per_node":      s.cfg.Limits.MaxDocsPerNode,
 				"max_redis_docs":         s.cfg.Limits.MaxRedisDocs,
 				"max_hot_cache":          s.cfg.Limits.MaxHotCache,
 				"mode":                   s.cfg.Crawler.Mode,
 				"proxy_group":            s.cfg.Crawler.ProxyGroup,
 				"shard_docs":             s.cfg.Cluster.ShardDocsPerNode,
 			},
-			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "max_hot_cache", "embedding"},
+			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "max_hot_cache", "max_docs_per_node", "embedding"},
 			"self_id":            s.cfg.Cluster.NodeID,
 			"models":             s.embeddingModels(),
 			"quant_modes":        embedding.QuantModes,
@@ -364,6 +367,17 @@ func (s *Server) aRules(w http.ResponseWriter, r *http.Request) {
 func (s *Server) aSeeds(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.Method == http.MethodGet {
+		// 域名 → 主副本节点，用于后台按节点分组展示种子归属
+		owner := map[string]string{}
+		if orow, err := s.db.Query(`SELECT domain,node_id FROM domain_replicas WHERE role='primary'`); err == nil {
+			for orow.Next() {
+				var dom, nid string
+				if orow.Scan(&dom, &nid) == nil {
+					owner[dom] = nid
+				}
+			}
+			orow.Close()
+		}
 		rows, err := s.db.QueryContext(ctx, `SELECT id,url,domain,name,category,weight,enabled,depth
 			FROM seeds ORDER BY weight DESC, id ASC`)
 		if err != nil {
@@ -375,6 +389,11 @@ func (s *Server) aSeeds(w http.ResponseWriter, r *http.Request) {
 		for rows.Next() {
 			var sd store.Seed
 			if rows.Scan(&sd.ID, &sd.URL, &sd.Domain, &sd.Name, &sd.Category, &sd.Weight, &sd.Enabled, &sd.Depth) == nil {
+				if nid, ok := owner[sd.Domain]; ok {
+					sd.NodeID = nid
+				} else {
+					sd.NodeID = s.cfg.Cluster.NodeID
+				}
 				out = append(out, sd)
 			}
 		}
@@ -411,6 +430,17 @@ func (s *Server) aSeeds(w http.ResponseWriter, r *http.Request) {
 		s.crawler.EnqueueURLs(ctx, []string{body.URL}, 0, int(body.Weight*100))
 	}
 	writeJSON(w, 200, map[string]interface{}{"ok": true})
+}
+
+// aDiscovered 发现域名池：抓取过程中自动登记的新站点，可供按节点查看。
+func (s *Server) aDiscovered(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	list, err := s.db.ListDiscoveredDomains(r.Context(), nodeID, 500)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]interface{}{"domains": list, "total": len(list), "node_id": nodeID})
 }
 
 func (s *Server) aCrawlStats(w http.ResponseWriter, r *http.Request) {
@@ -464,21 +494,15 @@ func (s *Server) aCrawlEnqueue(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) aCrawlLogs(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id,url,domain,status,http_code,bytes,error,duration_ms,node_id,COALESCE(rule_id,''),created_at
-		FROM crawl_logs ORDER BY id DESC LIMIT 120`)
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	limit := atoiDefault(r.URL.Query().Get("limit"), 120)
+	// 日志只存在各节点本地；主节点按需远程拉取，不落副本。
+	logs, err := s.master.NodeLogs(r.Context(), nodeID, limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 502, "读取节点日志失败: "+err.Error())
 		return
 	}
-	defer rows.Close()
-	var out []store.CrawlLog
-	for rows.Next() {
-		var l store.CrawlLog
-		if rows.Scan(&l.ID, &l.URL, &l.Domain, &l.Status, &l.HTTPCode, &l.Bytes, &l.Error, &l.DurationMS, &l.NodeID, &l.RuleID, &l.CreatedAt) == nil {
-			out = append(out, l)
-		}
-	}
-	writeJSON(w, 200, map[string]interface{}{"logs": out})
+	writeJSON(w, 200, map[string]interface{}{"logs": logs, "node_id": nodeID, "total": len(logs)})
 }
 
 func (s *Server) aDocs(w http.ResponseWriter, r *http.Request) {

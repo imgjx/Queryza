@@ -72,6 +72,8 @@ type Crawler struct {
 
 	// 自发现预算：非种子域名已入队页数（dMu 保护）
 	discoveredPages map[string]int
+	// 已登记到发现域名池的域名（dMu 保护），避免每页重复写库
+	knownDomains map[string]struct{}
 
 	// 精确内容去重：先查内存集合，未命中再落库核对
 	dMu  sync.Mutex
@@ -94,9 +96,11 @@ func New(cfg *config.Config, db *store.DB, cache *store.Cache, nodeID string, pr
 		nodeID: nodeID,
 		fetcher: NewFetcher(cfg.Crawler.DefaultHeaders, proxies, cfg.Crawler.TimeoutSec,
 			cfg.Crawler.RespectRobots, cfg.Crawler.PerDomainIntervalMS),
-		frontier: NewFrontier(db, nodeID, cfg.Limits.CrawlQueueMax),
-		indexer:  indexer,
-		writer:   newBatchWriter(db),
+		frontier:      NewFrontier(db, nodeID, cfg.Limits.CrawlQueueMax),
+		indexer:       indexer,
+		writer:        newBatchWriter(db),
+		knownDomains:  map[string]struct{}{},
+		discoveredPages: map[string]int{},
 	}
 	c.frontier.setSink(c.writer)
 	conc := cfg.Crawler.Concurrency
@@ -173,9 +177,14 @@ func (c *Crawler) LoadSeeds(ctx context.Context) (int, error) {
 		if s.Depth <= 0 {
 			s.Depth = c.cfg.Crawler.MaxDepth
 		}
-		_, err := c.db.ExecContext(ctx, `INSERT IGNORE INTO seeds(url,url_hash,domain,name,category,weight,enabled,depth)
+		res, err := c.db.ExecContext(ctx, `INSERT IGNORE INTO seeds(url,url_hash,domain,name,category,weight,enabled,depth)
 			VALUES(?,?,?,?,?,?,?,?)`, s.URL, URLHash(s.URL), host, s.Name, s.Category, s.Weight, enabled, s.Depth)
 		if err != nil {
+			continue
+		}
+		// 只对本次新插入的种子入队：已存在的种子不再重复排队，
+		// 否则每次启动/补种都会把整个种子表重新抓一遍。
+		if n, _ := res.RowsAffected(); n == 0 {
 			continue
 		}
 		added++
@@ -188,6 +197,57 @@ func (c *Crawler) LoadSeeds(ctx context.Context) (int, error) {
 	}
 	_, _ = c.frontier.Enqueue(ctx, c.prepareTasks(tasks))
 	return added, nil
+}
+
+// registerDiscovered 把抓取中发现的域名登记进「发现域名池」（异步、幂等、去重）。
+// 这样抓过的站点会沉淀下来，重启后从池继续，而不是回到原始种子重爬。
+func (c *Crawler) registerDiscovered(domain, source string) {
+	if domain == "" {
+		return
+	}
+	c.dMu.Lock()
+	if _, ok := c.knownDomains[domain]; ok {
+		c.dMu.Unlock()
+		return
+	}
+	c.knownDomains[domain] = struct{}{}
+	c.dMu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.db.UpsertDiscoveredDomain(ctx, domain, source, c.nodeID); err != nil {
+			// 写失败就放开，下一轮再补登
+			c.dMu.Lock()
+			delete(c.knownDomains, domain)
+			c.dMu.Unlock()
+		}
+	}()
+}
+
+// LoadDiscovered 从发现域名池补种：把池里尚未抓完的域名重新纳入抓取。
+// 入口用站点根地址兜底，同时异步扫 sitemap 找真正的内容页。
+func (c *Crawler) LoadDiscovered(ctx context.Context) int {
+	domains, err := c.db.PendingDiscoveredDomains(ctx, 3000)
+	if err != nil || len(domains) == 0 {
+		return 0
+	}
+	urls := make([]string, 0, len(domains))
+	hosts := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if !c.domainAllowed(d) {
+			continue
+		}
+		urls = append(urls, "https://"+d+"/")
+		hosts = append(hosts, d)
+	}
+	if len(urls) == 0 {
+		return 0
+	}
+	n, _ := c.EnqueueURLs(ctx, urls, 0, 0)
+	if len(hosts) > 0 {
+		c.StartSitemapScan(hosts)
+	}
+	return n
 }
 
 // isSeedDomain 判断域名是否在种子表里（复用 domainWeight 的 60s 缓存）。
@@ -583,6 +643,8 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 				}
 				if !c.isSeedDomain(ctx, h) {
 					depth = 0
+					// 新发现的域名沉淀进发现域名池，重启后从这里继续
+					c.registerDiscovered(h, t.Domain)
 				}
 			}
 			tasks = append(tasks, Task{URL: link, URLHash: URLHash(link), Domain: h, Depth: depth, Priority: 10})

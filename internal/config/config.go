@@ -174,6 +174,10 @@ type NodeEmbedding struct {
 
 type LimitsConfig struct {
 	MaxDBDocsPerNode int `yaml:"max_db_docs_per_node" json:"max_db_docs_per_node"`
+	// MaxDocsPerNode 单节点承载文档总数上限。节点文档数达到该值即判「满」：
+	// 主节点停止向它派新任务，并把它名下的域名分片均分迁到其他在线节点。
+	// 0 表示不限制。
+	MaxDocsPerNode int `yaml:"max_docs_per_node" json:"max_docs_per_node"`
 	MaxRedisDocs     int `yaml:"max_redis_docs" json:"max_redis_docs"`
 	MaxRedisHot      int `yaml:"max_redis_hot" json:"max_redis_hot"`
 	// MaxHotCache 本节点「热门查询保活缓存」的最大条数（Redis）。
@@ -193,8 +197,10 @@ type NodeOverride struct {
 	CrawlerEnabled *bool             `yaml:"crawler_enabled" json:"crawler_enabled,omitempty"`
 	ProxyGroup     *string           `yaml:"proxy_group" json:"proxy_group,omitempty"`
 	Headers        map[string]string `yaml:"headers" json:"headers,omitempty"`
-	MaxDBDocs      *int              `yaml:"max_db_docs" json:"max_db_docs,omitempty"`
-	MaxRedisDocs   *int              `yaml:"max_redis_docs" json:"max_redis_docs,omitempty"`
+	MaxDBDocs    *int `yaml:"max_db_docs" json:"max_db_docs,omitempty"`
+	MaxRedisDocs *int `yaml:"max_redis_docs" json:"max_redis_docs,omitempty"`
+	// MaxDocsPerNode 本节点文档总数上限；达到即判满并把任务卸走。0 表示继承全局
+	MaxDocsPerNode *int `yaml:"max_docs_per_node" json:"max_docs_per_node,omitempty"`
 	// MaxHotCache 本节点热门查询缓存条数；0 表示继承全局
 	MaxHotCache *int    `yaml:"max_hot_cache" json:"max_hot_cache,omitempty"`
 	Mode        *string `yaml:"mode" json:"mode,omitempty"`
@@ -244,7 +250,7 @@ func defaults() *Config {
 			Model: "text-embedding-3-small", Dim: 1536, Timeout: 20,
 			ModelsDir: "data/models", Endpoint: "auto", AutoDownload: true, AutoBackfill: true, BatchSize: 8,
 		},
-		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, MaxHotCache: 500, CrawlQueueMax: 500000, MaxMemDocs: 200000, MaxVectors: 100000},
+		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxDocsPerNode: 10000, MaxRedisDocs: 20000, MaxRedisHot: 200, MaxHotCache: 500, CrawlQueueMax: 500000, MaxMemDocs: 200000, MaxVectors: 100000},
 		Nodes:  map[string]NodeOverride{},
 	}
 }
@@ -409,6 +415,9 @@ func (c *Config) ApplyValues(o NodeOverride) {
 	if o.MaxDBDocs != nil {
 		c.Limits.MaxDBDocsPerNode = *o.MaxDBDocs
 	}
+	if o.MaxDocsPerNode != nil && *o.MaxDocsPerNode >= 0 {
+		c.Limits.MaxDocsPerNode = *o.MaxDocsPerNode
+	}
 	if o.MaxRedisDocs != nil {
 		c.Limits.MaxRedisDocs = *o.MaxRedisDocs
 	}
@@ -453,6 +462,7 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"proxy_group":            c.Crawler.ProxyGroup,
 		"headers":                c.Crawler.DefaultHeaders,
 		"max_db_docs":            c.Limits.MaxDBDocsPerNode,
+		"max_docs_per_node":      c.Limits.MaxDocsPerNode,
 		"max_redis_docs":         c.Limits.MaxRedisDocs,
 		"embedding_enabled":      c.Embedding.Enabled,
 		"embedding_provider":     c.Embedding.Provider,

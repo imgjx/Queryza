@@ -130,6 +130,9 @@ embedding:
 
 limits:
   max_db_docs_per_node: 1000000
+  # 单节点文档总数上限：达到即判「满」，主节点停止向它派新任务，
+  # 并把它名下的域名分片均分迁到其他在线节点。0 表示不限制。
+  max_docs_per_node: 10000
   # HNSW 向量索引条数上限（另受 768MB 内存预算约束）
   max_vectors: 100000
   max_redis_docs: 20000

@@ -89,6 +89,22 @@ var schema = []string{
 		KEY idx_domain (domain)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
+	// 发现域名池：抓取过程中从页面链接里捞到的站点，自动登记到这里。
+	// 重启后从这里继续抓，不再回退到 seeds.json 的原始种子慢慢重爬。
+	// 调度元数据，由主节点持有；node_id 记录首次发现它的节点。
+	`CREATE TABLE IF NOT EXISTS discovered_domains (
+		domain VARCHAR(255) NOT NULL PRIMARY KEY,
+		source_domain VARCHAR(255) NOT NULL DEFAULT '',
+		node_id VARCHAR(64) NOT NULL DEFAULT '',
+		status VARCHAR(16) NOT NULL DEFAULT 'new',
+		docs INT NOT NULL DEFAULT 0,
+		pages INT NOT NULL DEFAULT 0,
+		first_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+		KEY idx_status (status),
+		KEY idx_node (node_id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
 	`CREATE TABLE IF NOT EXISTS nodes (
 		id BIGINT AUTO_INCREMENT PRIMARY KEY,
 		node_id VARCHAR(64) NOT NULL,

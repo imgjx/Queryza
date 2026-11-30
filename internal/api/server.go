@@ -66,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/internal/assign", s.handleAssign)
 	mux.HandleFunc("/internal/ping", s.handlePing)
 	mux.HandleFunc("/internal/docs", s.handleInternalDocs)
+	mux.HandleFunc("/internal/logs", s.handleInternalLogs)
 	mux.HandleFunc("/internal/owned", s.handleInternalOwned)
 
 	// 子节点只提供内部接口：不带管理界面，也不对外暴露检索 API
@@ -243,6 +244,23 @@ func (s *Server) handleInternalDocs(w http.ResponseWriter, r *http.Request) {
 		OK: true, Docs: docs, Total: total, Page: q.Page, Size: q.Size,
 		Stats: &st, TopDomains: s.db.TopDomains(r.Context(), 12),
 	})
+}
+
+func (s *Server) handleInternalLogs(w http.ResponseWriter, r *http.Request) {
+	_, body, ok := s.requireInternal(w, r)
+	if !ok {
+		return
+	}
+	var req cluster.InternalLogsReq
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &req)
+	}
+	logs, err := s.db.RecentCrawlLogs(r.Context(), req.Limit)
+	if err != nil {
+		writeJSON(w, 200, cluster.InternalLogsResp{OK: false, Err: err.Error()})
+		return
+	}
+	writeJSON(w, 200, cluster.InternalLogsResp{OK: true, Logs: logs})
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {

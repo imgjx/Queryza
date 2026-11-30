@@ -232,6 +232,14 @@ tbody tr:last-child td{border-bottom:none}
 .seg button.on{background:#fff;color:var(--text);box-shadow:0 1px 3px rgba(15,23,42,.12)}
 .modal .sec-title{font-size:12px;font-weight:700;letter-spacing:.4px;color:var(--muted);text-transform:uppercase;
   margin:18px 0 8px;padding-top:14px;border-top:1px solid var(--line)}
+/* 列表按节点分组：顶部节点 Tab，无「全部」 */
+.node-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px}
+.ntab{display:inline-flex;align-items:center;gap:7px;padding:7px 14px;border-radius:9px;border:1px solid #e2e8f0;
+  background:#fff;color:#475569;font-size:13px;font-weight:600;cursor:pointer;transition:.15s}
+.ntab:hover{border-color:#cbd5e1;background:#f8fafc}
+.ntab.active{background:#0f172a;border-color:#0f172a;color:#fff}
+.ntab .ndot{width:7px;height:7px;border-radius:50%;background:#22c55e;flex:none}
+.ntab .ndot.off{background:#ef4444}
 </style>
 </head>
 <body>
@@ -390,13 +398,13 @@ tbody tr:last-child td{border-bottom:none}
         <!-- 文档库 -->
         <section v-if="page==='docs'">
           <div class="page-head"><div><h2>文档库</h2><p>按节点查看已抓取并建立索引的页面</p></div></div>
+          <div class="node-tabs">
+            <button v-for="n in nodeTabList" :key="n.node_id" class="ntab"
+                    :class="{active: docNode===n.node_id}" @click="docNode=n.node_id; loadDocs(1)">
+              <span class="ndot" :class="n.status==='online'?'':'off'"></span>{{ n.name || n.node_id }}
+            </button>
+          </div>
           <div class="toolbar" style="flex-wrap:wrap;gap:10px">
-            <select class="input" style="max-width:220px" v-model="docNode" @change="loadDocs(1)">
-              <option value="">本节点（{{ selfId }}）</option>
-              <option v-for="n in nodes.filter(x=>x.node_id!==selfId)" :key="n.node_id" :value="n.node_id">
-                {{ n.name || n.node_id }}{{ n.status==='online' ? '' : '（离线）' }}
-              </option>
-            </select>
             <input class="input" style="max-width:240px" v-model="docQuery" placeholder="搜索标题、URL 或域名…" @keyup.enter="loadDocs(1)">
             <select class="input" style="max-width:110px" v-model.number="docSize" @change="loadDocs(1)">
               <option :value="20">20 条/页</option>
@@ -440,7 +448,13 @@ tbody tr:last-child td{border-bottom:none}
 
         <!-- 种子站点 -->
         <section v-if="page==='seeds'">
-          <div class="page-head"><div><h2>种子站点</h2><p>基本索引表：全网/定向抓取的起点</p></div></div>
+          <div class="page-head"><div><h2>种子站点</h2><p>基本索引表：全网/定向抓取的起点；抓取中发现的新站点自动进入下方发现域名池</p></div></div>
+          <div class="node-tabs">
+            <button v-for="n in nodeTabList" :key="n.node_id" class="ntab"
+                    :class="{active: seedNode===n.node_id}" @click="seedNode=n.node_id">
+              <span class="ndot" :class="n.status==='online'?'':'off'"></span>{{ n.name || n.node_id }}
+            </button>
+          </div>
           <div class="grid" style="grid-template-columns:340px 1fr">
             <div class="panel"><div class="panel-head"><h3>新增种子</h3></div>
               <div class="panel-body">
@@ -458,21 +472,37 @@ tbody tr:last-child td{border-bottom:none}
               </div>
             </div>
             <div class="panel">
-              <div class="panel-head"><h3>种子列表</h3><span class="sub">{{ seeds.length }} 个站点</span></div>
+              <div class="panel-head"><h3>种子列表</h3><span class="sub">{{ seedsByNode.length }} 个站点</span></div>
               <table>
                 <thead><tr><th>名称</th><th>域名</th><th>分类</th><th>权重</th><th>状态</th></tr></thead>
                 <tbody>
-                  <tr v-for="s in seeds" :key="s.id">
+                  <tr v-for="s in seedsByNode" :key="s.id">
                     <td>{{ s.name || '—' }}</td>
                     <td><span class="badge gray">{{ s.domain }}</span></td>
                     <td class="muted">{{ s.category || '—' }}</td>
                     <td class="mono">{{ s.weight }}</td>
                     <td><span class="badge" :class="s.enabled?'ok':'gray'">{{ s.enabled?'启用':'停用' }}</span></td>
                   </tr>
-                  <tr v-if="!seeds.length"><td colspan="5" class="empty">暂无种子</td></tr>
+                  <tr v-if="!seedsByNode.length"><td colspan="5" class="empty">该节点暂无种子</td></tr>
                 </tbody>
               </table>
             </div>
+          </div>
+          <div class="panel" style="margin-top:16px">
+            <div class="panel-head"><h3>发现域名池</h3><span class="sub">{{ discoveredByNode.length }} 个站点 · 抓取中自动登记</span></div>
+            <table>
+              <thead><tr><th>域名</th><th>来源站点</th><th>文档数</th><th>状态</th><th>最近发现</th></tr></thead>
+              <tbody>
+                <tr v-for="d in discoveredByNode" :key="d.domain">
+                  <td><span class="badge gray">{{ d.domain }}</span></td>
+                  <td class="muted mono" style="font-size:12px">{{ d.source_domain || '—' }}</td>
+                  <td class="mono">{{ fmt(d.docs) }}</td>
+                  <td><span class="badge" :class="d.status==='seed'?'ok':(d.status==='blocked'?'err':'gray')">{{ d.status }}</span></td>
+                  <td class="muted" style="font-size:12px">{{ fmtTime(d.last_seen) }}</td>
+                </tr>
+                <tr v-if="!discoveredByNode.length"><td colspan="5" class="empty">该节点尚未发现新域名</td></tr>
+              </tbody>
+            </table>
           </div>
         </section>
 
@@ -546,8 +576,14 @@ tbody tr:last-child td{border-bottom:none}
 
         <!-- 抓取日志 -->
         <section v-if="page==='crawlLogs'">
-          <div class="page-head"><div><h2>抓取日志</h2><p>最近 120 条抓取记录</p></div>
+          <div class="page-head"><div><h2>抓取日志</h2><p>按节点实时拉取；日志只存在各节点本地，主节点不留副本</p></div>
             <button class="btn" @click="loadLogs">刷新</button></div>
+          <div class="node-tabs">
+            <button v-for="n in nodeTabList" :key="n.node_id" class="ntab"
+                    :class="{active: logNode===n.node_id}" @click="logNode=n.node_id; loadLogs()">
+              <span class="ndot" :class="n.status==='online'?'':'off'"></span>{{ n.name || n.node_id }}
+            </button>
+          </div>
           <div class="panel">
             <table>
               <thead><tr><th>状态</th><th>规则</th><th>URL</th><th>HTTP</th><th>大小</th><th>耗时</th><th>时间</th></tr></thead>
@@ -618,12 +654,18 @@ tbody tr:last-child td{border-bottom:none}
               <button class="btn" @click="loadAssign">刷新</button>
             </div>
           </div>
-          <div class="panel" style="margin-bottom:16px" v-if="shardPolicies.length">
-            <div style="padding:14px 16px 6px;font-weight:600;font-size:13.5px">分片策略（文档量前 200 的域名）</div>
+          <div class="node-tabs">
+            <button v-for="n in nodeTabList" :key="n.node_id" class="ntab"
+                    :class="{active: assignNode===n.node_id}" @click="assignNode=n.node_id">
+              <span class="ndot" :class="n.status==='online'?'':'off'"></span>{{ n.name || n.node_id }}
+            </button>
+          </div>
+          <div class="panel" style="margin-bottom:16px" v-if="shardsByNode.length">
+            <div style="padding:14px 16px 6px;font-weight:600;font-size:13.5px">分片策略（本节点负责的域名）</div>
             <table>
               <thead><tr><th>域名</th><th>文档数</th><th>当前分片</th><th>调整</th></tr></thead>
               <tbody>
-                <tr v-for="x in shardPolicies" :key="x.domain">
+                <tr v-for="x in shardsByNode" :key="x.domain">
                   <td><span class="badge gray">{{ x.domain }}</span></td>
                   <td class="mono">{{ fmt(x.docs) }}</td>
                   <td class="mono">×{{ x.shards }}</td>
@@ -641,7 +683,7 @@ tbody tr:last-child td{border-bottom:none}
             <table>
               <thead><tr><th>域名</th><th>分片</th><th>节点</th><th>角色</th><th>操作</th></tr></thead>
               <tbody>
-                <tr v-for="a in assignments" :key="a.domain + '#' + a.shard + a.node_id">
+                <tr v-for="a in assignmentsByNode" :key="a.domain + '#' + a.shard + a.node_id">
                   <td><span class="badge gray">{{ a.domain }}</span></td>
                   <td class="mono">#{{ a.shard }}</td>
                   <td class="mono">{{ a.node_id }}</td>
@@ -651,7 +693,7 @@ tbody tr:last-child td{border-bottom:none}
                     <span v-else class="muted">—</span>
                   </td>
                 </tr>
-                <tr v-if="!assignments.length"><td colspan="5" class="empty">暂无分配记录（抓取时自动生成）</td></tr>
+                <tr v-if="!assignmentsByNode.length"><td colspan="5" class="empty">该节点暂无分配记录（抓取时自动生成）</td></tr>
               </tbody>
             </table>
           </div>
@@ -1381,6 +1423,14 @@ const I18N = (function(){
   "操作": "Actions",
   "没有匹配的文档": "No matching documents",
   "该节点没有文档": "No documents on this node",
+  "发现域名池": "Discovered domains",
+  "该节点暂无种子": "No seeds on this node",
+  "该节点尚未发现新域名": "No discovered domains on this node",
+  "该节点暂无分配记录（抓取时自动生成）": "No assignments on this node yet (created while crawling)",
+  "分片策略（本节点负责的域名）": "Shard policy (domains owned by this node)",
+  "基本索引表：全网/定向抓取的起点；抓取中发现的新站点自动进入下方发现域名池": "Base index: the crawl starting point; new sites found while crawling land in the pool below",
+  "按节点实时拉取；日志只存在各节点本地，主节点不留副本": "Pulled live per node; logs stay on each node, the master keeps no copy",
+  "按节点查看已抓取并建立索引的页面": "Browse pages indexed on each node",
   "首页": "First",
   "上一页": "Prev",
   "下一页": "Next",
@@ -1847,6 +1897,21 @@ createApp({
     const docsLoading = ref(false);
     const selfId = computed(()=> nodeMeta.value.self_id || 'node-local');
     const docQuery = ref('');
+    const seedNode = ref('');
+    const logNode = ref('');
+    const assignNode = ref('');
+    const discovered = ref([]);
+    // 节点 Tab：列表一律以节点为划分，没有「全部」；默认选中本节点
+    const nodeTabList = computed(()=>{
+      const sid = selfId.value;
+      const list = nodes.value.slice();
+      if(!list.some(n=>n.node_id===sid)) list.unshift({node_id:sid, name:'本节点', status:'online', is_self:true});
+      return list;
+    });
+    const seedsByNode = computed(()=> seeds.value.filter(s=> (s.node_id || selfId.value) === (seedNode.value || selfId.value)));
+    const discoveredByNode = computed(()=> discovered.value.filter(d=> (d.node_id || selfId.value) === (seedNode.value || selfId.value)));
+    const assignmentsByNode = computed(()=> assignments.value.filter(a=> a.node_id === (assignNode.value || selfId.value)));
+    const shardsByNode = computed(()=> shardPolicies.value.filter(x=> (x.node_id || selfId.value) === (assignNode.value || selfId.value)));
     const seeds = ref([]);
     const hot = ref([]);
     const crawl = ref({stats:{}, queue:{}});
@@ -2027,7 +2092,7 @@ createApp({
       try{
         if(k==='overview') await refreshAll();
         else if(k==='docs') await loadDocs(1);
-        else if(k==='seeds') seeds.value = (await api('/admin/seeds')).seeds || [];
+        else if(k==='seeds') await loadSeeds();
         else if(k==='hot') hot.value = (await api('/admin/hot')).hot || [];
         else if(k==='crawl'){ crawl.value = await api('/admin/crawl/stats'); await loadSitemap(); }
         else if(k==='crawlLogs') await loadLogs();
@@ -2055,13 +2120,29 @@ createApp({
       }catch(e){ toast(e.message,'err'); }
       finally{ docsLoading.value = false; }
     }
-    async function loadLogs(){ try{ logs.value = (await api('/admin/crawl/logs')).logs || []; }catch(e){ toast(e.message,'err'); } }
+    async function loadLogs(){
+      try{
+        const qs = '/admin/crawl/logs?node_id='+encodeURIComponent(logNode.value||'');
+        logs.value = (await api(qs)).logs || [];
+      }catch(e){ toast(e.message,'err'); }
+    }
+    async function loadSeeds(){
+      try{
+        seeds.value = (await api('/admin/seeds')).seeds || [];
+        discovered.value = (await api('/admin/discovered')).domains || [];
+      }catch(e){ toast(e.message,'err'); }
+    }
     async function loadNodes(){
       try{
         const d = await api('/admin/nodes');
         nodes.value = d.nodes || [];
         nodeMeta.value = {replica_factor:d.replica_factor, require_auth:d.require_auth,
           self_id:d.self_id, join_bases:d.join_bases||[], primary_counts:d.primary_counts||{}};
+        const sid = d.self_id || 'node-local';
+        if(!docNode.value) docNode.value = sid;
+        if(!seedNode.value) seedNode.value = sid;
+        if(!logNode.value) logNode.value = sid;
+        if(!assignNode.value) assignNode.value = sid;
       }catch(e){ toast(e.message,'err'); }
     }
     function isEN(){ return lang.value === 'en'; }
@@ -2269,6 +2350,7 @@ createApp({
         assignments.value = d.assignments || [];
         if(d.primary_counts) nodeMeta.value = {...nodeMeta.value, primary_counts: d.primary_counts};
         shardPolicies.value = (await api('/admin/shards')).shards || [];
+        if(!assignNode.value) assignNode.value = nodeMeta.value.self_id || selfId.value;
       }catch(e){ toast(e.message,'err'); }
     }
     async function doRebalance(){
@@ -2425,6 +2507,8 @@ createApp({
 
     return { token, adminName, page, sideOpen, loading, logging, loginErr, loginForm,
       overview, docsData, docQuery, docNode, docSize, docsLoading, selfId, hl, searchSize,
+      seedNode, logNode, assignNode, discovered, nodeTabList, seedsByNode, discoveredByNode,
+      assignmentsByNode, shardsByNode, loadSeeds,
       shardPolicies, rebalancing, doRebalance, autoShard, setShards, moveRoute,
       sugItems, showSug, onQueryInput, pickSug, hideSug, seeds, hot, crawl, logs, nodes, assignments,
       searchQuery, searchRes, searching, qLogs, config, keys, enqueueText, hdrKey, hdrVal,

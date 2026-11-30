@@ -355,13 +355,15 @@ func nodeLoadRate(n store.Node, load map[string]int) float64 {
 }
 
 // pickNode 选择「负载/权重」最小的节点；同分时按 node_id 稳定排序，seed 用于错开分片。
+// 已达文档上限的节点不再接新任务；只有全部节点都满时才退而求其次。
 func (m *Master) pickNode(nodes []store.Node, load map[string]int, seed int) string {
 	if len(nodes) == 0 {
 		return ""
 	}
+	cand := m.availableNodes(nodes)
 	best := ""
 	bestRate := 1e18
-	for _, n := range nodes {
+	for _, n := range cand {
 		rate := nodeLoadRate(n, load)
 		if rate < bestRate-1e-9 {
 			best, bestRate = n.NodeID, rate
@@ -372,13 +374,116 @@ func (m *Master) pickNode(nodes []store.Node, load map[string]int, seed int) str
 		}
 	}
 	// 同一轮多个分片按 seed 轮转，避免所有分片挤到同一个节点
-	if len(nodes) > 1 && seed > 0 {
-		idx := seed % len(nodes)
-		if cand := nodes[idx].NodeID; cand != "" && nodeLoadRate(nodes[idx], load) <= bestRate+1e-9 {
-			best = cand
+	if len(cand) > 1 && seed > 0 {
+		idx := seed % len(cand)
+		if c := cand[idx].NodeID; c != "" && nodeLoadRate(cand[idx], load) <= bestRate+1e-9 {
+			best = c
 		}
 	}
 	return best
+}
+
+// availableNodes 过滤掉已达文档上限的节点；若全部已满则原样返回（避免无处可分）。
+func (m *Master) availableNodes(nodes []store.Node) []store.Node {
+	maxDocs := m.cfg.Limits.MaxDocsPerNode
+	if maxDocs <= 0 {
+		return nodes
+	}
+	out := make([]store.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.DocCount < int64(maxDocs) {
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return nodes
+	}
+	return out
+}
+
+// DrainNode 把某个节点名下的全部主副本均分迁到其他在线且未满的节点。
+// 用于节点文档数达到上限后的「整节点卸载」：迁完该节点不再负责任何域名。
+func (m *Master) DrainNode(nodeID string) int {
+	if nodeID == "" {
+		return 0
+	}
+	maxDocs := m.cfg.Limits.MaxDocsPerNode
+	nodes := m.OnlineNodes()
+	targets := make([]store.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.NodeID == nodeID {
+			continue
+		}
+		if maxDocs > 0 && n.DocCount >= int64(maxDocs) {
+			continue
+		}
+		targets = append(targets, n)
+	}
+	if len(targets) == 0 {
+		return 0
+	}
+	rows, err := m.db.Query(`SELECT domain,shard FROM domain_replicas WHERE role='primary' AND node_id=?`, nodeID)
+	if err != nil {
+		return 0
+	}
+	type route struct {
+		domain string
+		shard  int
+	}
+	var routes []route
+	for rows.Next() {
+		var r route
+		if rows.Scan(&r.domain, &r.shard) == nil {
+			routes = append(routes, r)
+		}
+	}
+	rows.Close()
+	if len(routes) == 0 {
+		return 0
+	}
+
+	load := m.loadMap()
+	moved := 0
+	for _, r := range routes {
+		target := m.pickNode(targets, load, r.shard)
+		if target == "" {
+			continue
+		}
+		// 原主副本降为副本（数据保留在该节点作为只读副本），目标节点升为主副本
+		if _, err := m.db.Exec(`UPDATE domain_replicas SET role='replica'
+			WHERE domain=? AND shard=? AND node_id=?`, r.domain, r.shard, nodeID); err != nil {
+			continue
+		}
+		if _, err := m.db.Exec(`INSERT INTO domain_replicas(domain,shard,node_id,role,weight)
+			VALUES(?,?,?,'primary',1) ON DUPLICATE KEY UPDATE role='primary'`, r.domain, r.shard, target); err != nil {
+			continue
+		}
+		load[target]++
+		moved++
+	}
+	if moved > 0 {
+		m.invalidateDomains()
+	}
+	return moved
+}
+
+// DrainFullNodes 对所有达到单节点文档上限的节点执行整节点卸载。返回迁走的分片数。
+func (m *Master) DrainFullNodes() int {
+	maxDocs := m.cfg.Limits.MaxDocsPerNode
+	if maxDocs <= 0 {
+		return 0
+	}
+	total := 0
+	for _, n := range m.OnlineNodes() {
+		if n.DocCount < int64(maxDocs) {
+			continue
+		}
+		if moved := m.DrainNode(n.NodeID); moved > 0 {
+			log.Printf("节点 %s 已达 %d/%d 篇，整节点卸载 %d 个分片到其他节点", n.NodeID, n.DocCount, maxDocs, moved)
+			total += moved
+		}
+	}
+	return total
 }
 
 // OwnDomain 判断本节点是否为该域名（shard 0）的主副本。
@@ -432,9 +537,14 @@ func (m *Master) Rebalance() int {
 	}
 
 	online := map[string]bool{}
+	full := map[string]bool{}
+	maxDocs := m.cfg.Limits.MaxDocsPerNode
 	var sumWeight float64
 	for _, n := range nodes {
 		online[n.NodeID] = true
+		if maxDocs > 0 && n.DocCount >= int64(maxDocs) {
+			full[n.NodeID] = true
+		}
 		w := n.Weight
 		if w <= 0 {
 			w = 1
@@ -474,6 +584,10 @@ func (m *Master) Rebalance() int {
 			over := float64(c) - target[id]
 			if over > hiOver {
 				hi, hiOver = id, over
+			}
+			// 满节点只出不进：不作为迁移目标
+			if full[id] {
+				continue
 			}
 			if under := target[id] - float64(c); under > loUnder {
 				lo, loUnder = id, under
@@ -577,13 +691,16 @@ type ShardPolicy struct {
 	Domain string `json:"domain"`
 	Shards int    `json:"shards"`
 	Docs   int64  `json:"docs"`
+	// NodeID 该域名 shard 0 的主副本节点，供后台按节点分组
+	NodeID string `json:"node_id"`
 }
 
 // ShardPolicies 返回文档量靠前的域名的分片情况，供后台查看。
 func (m *Master) ShardPolicies(ctx context.Context) []ShardPolicy {
 	rows, err := m.db.QueryContext(ctx, `SELECT d.domain, COUNT(*) c,
-		COALESCE((SELECT shards FROM domain_shards s WHERE s.domain=d.domain),1) sh
-		FROM documents d GROUP BY d.domain ORDER BY c DESC LIMIT 200`)
+		COALESCE((SELECT shards FROM domain_shards s WHERE s.domain=d.domain),1) sh,
+		COALESCE((SELECT r.node_id FROM domain_replicas r WHERE r.domain=d.domain AND r.shard=0 AND r.role='primary' LIMIT 1),'') nid
+		FROM documents d GROUP BY d.domain ORDER BY c DESC LIMIT 500`)
 	if err != nil {
 		return nil
 	}
@@ -591,7 +708,7 @@ func (m *Master) ShardPolicies(ctx context.Context) []ShardPolicy {
 	out := make([]ShardPolicy, 0, 32)
 	for rows.Next() {
 		var p ShardPolicy
-		if rows.Scan(&p.Domain, &p.Docs, &p.Shards) == nil {
+		if rows.Scan(&p.Domain, &p.Docs, &p.Shards, &p.NodeID) == nil {
 			out = append(out, p)
 		}
 	}

@@ -35,6 +35,20 @@ type Seed struct {
 	Weight   float64 `json:"weight"`
 	Enabled  bool    `json:"enabled"`
 	Depth    int     `json:"depth"`
+	// NodeID 该种子域名当前的主副本节点，仅用于后台按节点分组展示，不落库
+	NodeID string `json:"node_id,omitempty"`
+}
+
+// DiscoveredDomain 抓取过程中自动发现并登记的站点。
+type DiscoveredDomain struct {
+	Domain       string    `json:"domain"`
+	SourceDomain string    `json:"source_domain"`
+	NodeID       string    `json:"node_id"`
+	Status       string    `json:"status"`
+	Docs         int       `json:"docs"`
+	Pages        int       `json:"pages"`
+	FirstSeen    time.Time `json:"first_seen"`
+	LastSeen     time.Time `json:"last_seen"`
 }
 
 type Node struct {
