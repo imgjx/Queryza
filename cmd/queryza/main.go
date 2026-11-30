@@ -115,6 +115,7 @@ func main() {
 	vecIdx := index.NewVecIndex(cfg.Limits.MaxVectors)
 	indexer.SetVectorIndex(vecIdx)
 	searcher.SetVectorIndex(vecIdx)
+	searcher.SetHotCacheMax(int64(cfg.Limits.MaxHotCache))
 
 	proxies := loadProxyGroup(db, cfg.Crawler.ProxyGroup)
 	cr := crawler.New(cfg, db, cache, cfg.Cluster.NodeID, proxies, indexer)
@@ -136,12 +137,12 @@ func main() {
 	cr.SetOwnership(master)
 
 	// 后台「节点管理」里设置的独立配置：启动时全量应用，运行时每 20 秒轮询热更
-	lastCfgFp, lastEmbFp := applyNodeOverride(db, cfg, cr, indexer)
+	lastCfgFp, lastEmbFp := applyNodeOverride(db, cfg, cr, indexer, searcher)
 
 	ctx, stopContext := context.WithCancel(context.Background())
 	defer stopContext()
 	if cfg.Cluster.Role != "node" {
-		go watchNodeOverride(ctx, db, cfg, cr, indexer, lastCfgFp, lastEmbFp)
+		go watchNodeOverride(ctx, db, cfg, cr, indexer, searcher, lastCfgFp, lastEmbFp)
 	}
 	go index.KeepVecIndex(ctx, vecIdx, db, embedder)
 	go indexer.StartAutoBackfill(ctx)
@@ -266,7 +267,7 @@ func main() {
 
 // applyNodeOverride 读取后台保存的本节点独立配置并应用（启动时全量生效）。
 // 返回抓取配置与向量配置的指纹，供运行时轮询比对。
-func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix *index.Indexer) (string, string) {
+func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix *index.Indexer, se *search.Searcher) (string, string) {
 	emb := cfg.EmbeddingFor(config.NodeOverride{})
 	fp := ""
 	raw := db.GetConfig("node_override", "")
@@ -289,9 +290,12 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 	if ix != nil {
 		ix.Embedder().Reload(emb)
 	}
-	log.Printf("已应用节点独立配置: 并发=%d 同域间隔=%dms 单次上限=%d 向量=%s/%s",
+	if se != nil {
+		se.SetHotCacheMax(int64(cfg.Limits.MaxHotCache))
+	}
+	log.Printf("已应用节点独立配置: 并发=%d 同域间隔=%dms 单次上限=%d 热门缓存=%d 向量=%s/%s",
 		cfg.Crawler.Concurrency, cfg.Crawler.PerDomainIntervalMS, cfg.Crawler.MaxPagesPerRun,
-		emb.Provider, emb.Model)
+		cfg.Limits.MaxHotCache, emb.Provider, emb.Model)
 	eb, _ := json.Marshal(emb)
 	return fp, string(eb)
 }
@@ -299,7 +303,7 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 // watchNodeOverride 轮询后台下发的节点配置：抓取参数走原子热更，
 // 向量配置交给 Manager 在后台重载，避免与检索协程争用配置结构。
 func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr *crawler.Crawler,
-	ix *index.Indexer, last, lastEmb string) {
+	ix *index.Indexer, se *search.Searcher, last, lastEmb string) {
 	t := time.NewTicker(20 * time.Second)
 	defer t.Stop()
 	for {
@@ -327,6 +331,10 @@ func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr
 							if o.MaxPagesPerRun != nil {
 								cr.SetMaxPages(*o.MaxPagesPerRun)
 							}
+						}
+						if se != nil && o.MaxHotCache != nil && *o.MaxHotCache >= 0 {
+							cfg.Limits.MaxHotCache = *o.MaxHotCache
+							se.SetHotCacheMax(int64(*o.MaxHotCache))
 						}
 						log.Printf("节点配置已更新（后台下发）: %s", fp)
 					}

@@ -1,6 +1,6 @@
 # Queryza
 
-A distributed full-text search engine that exposes a single HTTP API. Go for the service, C++ for the ranking algorithms, MySQL + Redis for storage, Vue 3 for the admin console.
+A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels**, MySQL + Redis for storage, Vue 3 for the admin console.
 
 Current version **v0.1.3**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster. The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
@@ -59,7 +59,8 @@ but search only asks the primary replica. Replicas stay idle and take over on fa
 - **Domain replicas**: every domain is assigned `replica_factor` nodes (default 1). One of them is the **primary replica** and owns crawling and indexing; search only queries the primary so the same document is never returned twice.
 - **Failover**: when the primary is offline the master transparently queries a replica holding the same domain; after a heartbeat timeout the replica is promoted.
 - **Rebalancing**: when a node joins, part of the primary load moves from the busiest node to the idlest one, and the replica count is topped up.
-- **Hot / cold split**: cold data in MySQL, hot documents, query results and trending terms in Redis.
+- **Hot / cold split**: cold data in MySQL; Redis holds only temporary data — trending terms, short-lived query results and a **hot-query cache** (results of queries searched ≥3 times in a day are passively promoted into a keep-alive cache, LRU-evicted past `limits.max_hot_cache`, configurable per node). Redis is never a database substitute; the full corpus lives in MySQL only.
+- **Resident crawler**: crawling starts on boot and never stops (`crawler.auto_start`, on by default). When the frontier runs dry the crawler re-seeds, re-scans sitemaps (every 10 min) and starts a new round; `max_pages_per_run` is a per-round cap with a 30 s cooldown between rounds.
 - **Node authentication**: all `/internal/*` calls between nodes use HMAC-SHA256 with one key per node; unregistered or disabled nodes get 403.
 - **Single scheduler**: the master handles registration, heartbeats, shard assignment and search fan-out. Without it the cluster cannot schedule (by design; active/standby is future work).
 
@@ -80,7 +81,7 @@ Five built-in models in a fixed order — the first is the default and the recom
 
 | # | Model | Dim | Size | Pooling | Languages | Open-source |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | zh | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembedding-v1-flash` | 256 | 48 MB | mean | zh | [huggingface.co/imgjx/awaembedding-v1-flash](https://huggingface.co/imgjx/awaembedding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | zh / en | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
 | 3 | `bge-base-zh-v1.5` | 768 | 400 MB | cls | zh / en | [huggingface.co/BAAI/bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) |
 | 4 | `m3e-small` | 512 | 100 MB | mean | zh | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
@@ -110,7 +111,7 @@ nodes:
   node-2:
     embedding:                 # this node opts out of the shared config
       provider: local
-      model: awaembdding-v1-flash
+      model: awaembedding-v1-flash
       models_dir: data/models
       endpoint: auto           # auto | official | mirror
       auto_download: true
@@ -164,7 +165,7 @@ A seed usually gives you one homepage. A sitemap gives you every article at once
 3. follow `<sitemapindex>` children (up to `sitemap_max_files`, `.xml.gz` handled);
 4. keep same-site, HTML-looking URLs, cap each domain at `sitemap_max_urls`, and enqueue them above ordinary discovered links.
 
-The scan runs once when a crawl starts (`crawler.sitemap: true`) and can be triggered by hand from **Crawl → Scan sitemaps**. That panel also shows the last result: domains, files, URLs found, queued, skipped, errors and elapsed time.
+The scan runs when a crawl starts (`crawler.sitemap: true`) and is re-run automatically every 10 minutes while the crawler is resident, so newly published articles keep flowing in; it can also be triggered by hand from **Crawl → Scan sitemaps**. That panel also shows the last result: domains, files, URLs found, queued, skipped, errors and elapsed time.
 
 ## Layout
 
@@ -244,7 +245,7 @@ On startup the terminal prints the random admin path and the login account (defa
 Open the `http://127.0.0.1:8080/qz-xxxxxxxx` path printed by the terminal. From there you can:
 
 - watch index size, crawl progress and node status
-- start / stop crawling and enqueue URLs manually
+- enqueue URLs manually (crawling itself is resident and starts automatically)
 - manage seed sites
 - run search tests (tokens, BM25, vector score, source, keyword highlight, pagination, suggestions)
 - browse the document library, grouped by node, paginated server-side
@@ -448,7 +449,7 @@ Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 | Replicas | one primary and one replica per domain; search keeps working when the primary dies |
 | Auth | unsigned / forged / unregistered node all return 401 |
 | Rule hits | cnblogs, ithome, infoq, jianshu, douban, sspai extracted by their own rules |
-| Vector | `awaembdding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; HNSW built in 0.6 s, 0.57 ms per 500-candidate recall; ~7 ms end-to-end on cache hit |
+| Vector | `awaembedding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; HNSW built in 0.6 s, 0.57 ms per 500-candidate recall; ~7 ms end-to-end on cache hit |
 
 ### Performance (after the 0.1.1 optimisation pass)
 

@@ -370,7 +370,9 @@ tbody tr:last-child td{border-bottom:none}
             </div>
 
             <div class="panel">
-              <div class="panel-head"><h3>热门查询</h3><span class="sub">实时</span></div>
+              <div class="panel-head"><h3>热门查询</h3>
+                <span class="sub">{{ isEN() ? 'live' : '实时' }}<template v-if="overview.hot_cache">
+                   · {{ isEN() ? 'cache' : '缓存' }} {{ overview.hot_cache.count }}/{{ overview.hot_cache.max }}</template></span></div>
               <div class="panel-body" style="padding:8px 10px">
                 <div v-if="!overview.hot_queries || !overview.hot_queries.length" class="empty">暂无查询数据</div>
                 <div v-for="(h,i) in overview.hot_queries" :key="h.query" class="row" style="justify-content:space-between;padding:9px 10px;border-radius:8px">
@@ -902,6 +904,7 @@ tbody tr:last-child td{border-bottom:none}
               <div class="row">
                 <div class="field" style="flex:1"><label>单节点最大文档数</label><input class="input" type="number" v-model.number="config.limits.max_db_docs_per_node"></div>
                 <div class="field" style="flex:1"><label>Redis 最大文档数</label><input class="input" type="number" v-model.number="config.limits.max_redis_docs"></div>
+                <div class="field" style="flex:1"><label>热门查询缓存条数</label><input class="input" type="number" min="0" v-model.number="config.limits.max_hot_cache"></div>
               </div>
               <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.respect_robots"> 遵循 robots.txt</label>
               <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.sitemap"> 自动扫描 sitemap（启动抓取时发现站点地图里的 URL）</label>
@@ -1054,6 +1057,8 @@ tbody tr:last-child td{border-bottom:none}
           <input class="input" type="number" min="0" v-model.number="nodeCfgForm.max_db_docs" :placeholder="'继承全局 ' + (nodeCfgDefaults.max_db_docs ?? '')"></div>
         <div class="field" style="flex:1"><label>最大 Redis 文档数</label>
           <input class="input" type="number" min="0" v-model.number="nodeCfgForm.max_redis_docs" :placeholder="'继承全局 ' + (nodeCfgDefaults.max_redis_docs ?? '')"></div>
+        <div class="field" style="flex:1"><label>热门查询缓存条数</label>
+          <input class="input" type="number" min="0" v-model.number="nodeCfgForm.max_hot_cache" :placeholder="'继承全局 ' + (nodeCfgDefaults.max_hot_cache ?? '')"></div>
         <div class="field" style="width:170px"><label>单分片文档上限</label>
           <input class="input" type="number" min="0" v-model.number="nodeCfgForm.shard_docs" :placeholder="'继承全局 ' + (nodeCfgDefaults.shard_docs ?? '')"></div>
       </div>
@@ -1518,6 +1523,8 @@ const I18N = (function(){
   "代理组名称": "Proxy group",
   "单节点最大文档数": "Max docs per node",
   "Redis 最大文档数": "Max Redis docs",
+  "热门查询缓存条数": "Hot-query cache entries",
+  "热门查询缓存": "Hot-query cache",
   "遵循 robots.txt": "Respect robots.txt",
   "全局默认，节点可覆盖": "Global defaults, overridable per node",
   "Header 名称": "Header name",
@@ -1853,9 +1860,9 @@ createApp({
     const showNodeCfg = ref(false);
     const nodeCfgDefaults = ref({});
     const nodeCfgForm = reactive({node_id:'', concurrency:null, per_domain_interval_ms:null,
-      max_pages_per_run:null, max_db_docs:null, max_redis_docs:null, weight:null,
+      max_pages_per_run:null, max_db_docs:null, max_redis_docs:null, max_hot_cache:null, weight:null,
       mode:'', proxy_group:'', headersText:'',
-      embMode:'inherit', embProvider:'local', embModel:'awaembdding-v1-flash', embThreads:null,
+      embMode:'inherit', embProvider:'local', embModel:'awaembedding-v1-flash', embThreads:null,
       embBaseUrl:'', embApiKey:'', embDim:null, embAutoDownload:true,
       shard_docs:null, embQuantize:'int8'});
     const rules = ref([]);
@@ -2178,6 +2185,7 @@ createApp({
         nodeCfgForm.max_pages_per_run = o.max_pages_per_run ?? null;
         nodeCfgForm.max_db_docs = o.max_db_docs ?? null;
         nodeCfgForm.max_redis_docs = o.max_redis_docs ?? null;
+          nodeCfgForm.max_hot_cache = o.max_hot_cache ?? null;
         nodeCfgForm.shard_docs = o.shard_docs ?? null;
         nodeCfgForm.weight = o.weight ?? null;
         nodeCfgForm.mode = o.mode || '';
@@ -2214,7 +2222,7 @@ createApp({
     }
     async function saveNodeCfg(){
       const body = {node_id: nodeCfgForm.node_id};
-      const numKeys = ['concurrency','per_domain_interval_ms','max_pages_per_run','max_db_docs','max_redis_docs','shard_docs','weight'];
+      const numKeys = ['concurrency','per_domain_interval_ms','max_pages_per_run','max_db_docs','max_redis_docs','max_hot_cache','shard_docs','weight'];
       for(const k of numKeys){
         const v = nodeCfgForm[k];
         if(v===null || v===undefined || v==='' || isNaN(v)) continue;

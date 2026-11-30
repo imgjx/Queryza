@@ -18,7 +18,7 @@ func cosOf(a, b []float32) float64 {
 
 func TestQuantCompare(t *testing.T) {
 	cases := []struct{ id, dir string }{
-		{"awaembdding-v1-flash", "/workspace/queryza/data/models/awaembdding-v1-flash"},
+		{"awaembedding-v1-flash", "/workspace/queryza/data/models/awaembedding-v1-flash"},
 		{"bge-zh-small", "/workspace/queryza/data/models/bge-zh-small"},
 		{"m3e", "/workspace/queryza/data/models/m3e"},
 	}

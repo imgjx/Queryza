@@ -4,7 +4,7 @@
 
 ## [0.1.3] - 2026-11-29
 
-本轮七块内容：**中英文界面**、**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容）、**HNSW 向量索引**（hnswlib C++）、**int8 / int4 / fp32 量化**、**sitemap 自动发现**、**按权限分级的自动化 API（含完整文档）**、**分片超限自动拆分**。
+本轮九块内容：**中英文界面**、**节点级向量模型**（纯 Go 本地推理 / OpenAI 兼容）、**HNSW 向量索引**（hnswlib C++）、**int8 / int4 / fp32 量化**、**sitemap 自动发现**、**按权限分级的自动化 API（含完整文档）**、**分片超限自动拆分**、**常驻抓取 + 热门查询缓存**、**Transformer 前向 C++ 化**。
 
 ### 多语言
 
@@ -21,7 +21,7 @@
 - 新增 `internal/embedding`：
   - **纯 Go 推理**，不依赖 Python / ONNX Runtime / libtorch。自研 pickle 解释器读 `model.pt` / `pytorch_model.bin`，
     自研 safetensors 解析；两套分词器（byte-level BPE、WordPiece + `BertNormalizer`），支持 `added_tokens` 与 `TemplateProcessing`。
-  - **模型目录**五个、顺序不变：`awaembdding-v1-flash`（256 维，主推）→ `bge-small-zh-v1.5`（512 维，CLS）→
+  - **模型目录**五个、顺序不变：`awaembedding-v1-flash`（256 维，主推）→ `bge-small-zh-v1.5`（512 维，CLS）→
     `bge-base-zh-v1.5`（768 维，CLS）→ `m3e-small`（512 维，mean）→ `m3e-base`（768 维，mean）。
     每个模型带开源地址、体积、维度、池化方式与中英文简介。
   - **动态下载**：先探测 Hugging Face 官方，不通则自动切 `hf-mirror.com`，结果缓存 10 分钟；下载失败换源重试，
@@ -54,6 +54,38 @@
 - 入队优先级高于普通扩散链接、低于种子，仍走 `prepareTasks` 的分片归属判断，多节点下不会抢别人的分片。
 - 启动抓取后自动扫一遍本节点负责的域名；后台「任务控制」新增面板与「扫描 sitemap」按钮，展示域名 / 文件 / 发现 / 入队 / 跳过 / 失败 / 耗时。
 - 新增配置：`crawler.sitemap`、`crawler.sitemap_max_urls`、`crawler.sitemap_max_files`、`crawler.sitemap_max_domains`，后台系统配置里可开关。
+
+### 常驻抓取
+
+- 抓取不再「跑完一轮就停」：服务启动即常驻抓取（`auto_start` 默认开），队列耗尽后自动
+  补种、按需重扫 sitemap（默认 10 分钟一次）、开下一轮，持续发现新内容，不需要手动点「启动抓取」。
+- `max_pages_per_run` 从「总上限」改为「**每轮上限**」：达到后冷却 30 秒自动开新一轮，
+  单轮之间留出间隔避免对同一批站点连续施压。
+- 续轮时把卡在 `fetching` 超过 5 分钟的任务复位回队列（进程中断遗留），并打印轮次日志。
+- 抓取统计新增 `round`（当前轮次）、`round_done`（本轮已抓）、`round_max`（每轮上限）。
+
+### 热门查询缓存（Redis）
+
+- Redis 重新定位为「**临时数据 + 热门查询**」，不是数据库的替代，全量数据永远只在 MySQL：
+  - 同一查询当天被搜到第 **3 次**起，结果**被动**写入保活缓存（冷门查询不占空间）；
+  - 命中即续保活（刷新访问时间），读取顺序：保活缓存 → 60 秒短缓存 → 真实检索；
+  - 容量按「最久没人查」淘汰，不会把缓存撑爆；另有 7 天兜底 TTL 防残留。
+- 新配置 `limits.max_hot_cache`（默认 500 条，0 关闭），支持**节点独立配置**逐节点覆盖、热生效；
+  节点配置弹窗与系统配置页均可设置，概览页「热门查询」卡片显示当前缓存条数。
+
+### Transformer 前向 C++ 化
+
+- 向量模型的前向内核下沉到 `algo/qztfm.cpp`（随 `libqzalgo.a` 静态链接）：线性层（8 路展开
+  点积 + 自动向量化）、LayerNorm、双向 self-attention（QK^T + softmax + 加权 V）、GELU、
+  whitening 矩阵乘、int8/int4 反量化全部改走 C++；线程并行仍由 Go 侧编排，C 端无全局状态。
+- 精度不变：对参考实现的余弦仍是 awa ≥0.99999、BGE/M3E 1.0000000，int8 ≥0.9998。
+- 速度明显提升（32 核 8 线程，单条文本 fp32）：awa 24.9 → **10.5 ms**、bge-small 42.4 → 19.6 ms、
+  m3e-small 42.9 → 18.9 ms；int8 编码 awa 30.6 → 13.2 ms。
+
+### 模型改名
+
+- `imgjx/awaembdding-v1-flash` 更名为 **`imgjx/awaembedding-v1-flash`**（修正拼写），代码、
+  文档、默认配置、后台界面同步更新；旧名保留为别名，老配置和老模型目录仍可识别。
 
 ### 向量索引（HNSW）
 

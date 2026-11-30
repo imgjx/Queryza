@@ -12,17 +12,17 @@ Queryza 用两种 Provider 之一把文档转成向量，向量以 `BLOB` 存在
 
 | # | 模型 ID | 展示名 | 维度 | 池化 | 体积 | 语言 | 开源地址 |
 |---|---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | 中文 | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
+| 1 | `awaembedding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | 中文 | <https://huggingface.co/imgjx/awaembedding-v1-flash> |
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | 中 / 英 | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
 | 3 | `bge-zh-base` | bge-base-zh-v1.5 | 768 | cls | 400 MB | 中 / 英 | <https://huggingface.co/BAAI/bge-base-zh-v1.5> |
 | 4 | `m3e` | m3e-small | 512 | mean | 100 MB | 中文 | <https://huggingface.co/moka-ai/m3e-small> |
 | 5 | `m3e-base` | m3e-base | 768 | mean | 400 MB | 中文 | <https://huggingface.co/moka-ai/m3e-base> |
 
-### 1. awaembdding-v1-flash
+### 1. awaembedding-v1-flash
 
 12M 参数、256 维，CPU 上最快，本地部署的默认选择。
 
-- 开源地址：<https://huggingface.co/imgjx/awaembdding-v1-flash>
+- 开源地址：<https://huggingface.co/imgjx/awaembedding-v1-flash>
 - 结构：Pre-LN 双向 Transformer、融合 QKV、masked mean 池化、线性 head + 去均值 + whitening。
 - 规模：8 层、隐层 256、8 头、FFN 1664、词表 10,992（BPE）、最长 384 token。
 - 语言：**中文优先**。tokenizer 与训练数据让它带有一定多语言能力，但模型卡明确说明非中文效果**明显偏弱**，不要依赖。
@@ -71,7 +71,7 @@ Queryza 用两种 Provider 之一把文档转成向量，向量以 `BLOB` 存在
 推理**不依赖** Python、ONNX Runtime、libtorch 或 CGO。一个模型就是一个目录：
 
 ```
-data/models/awaembdding-v1-flash/
+data/models/awaembedding-v1-flash/
 ├── model.pt
 ├── tokenizer.json
 ├── README.md
@@ -119,7 +119,7 @@ data/models/awaembdding-v1-flash/
 
 | 模型 | 维度 | fp32 | int8 | cos(fp32, int8) |
 |---|---|---|---|---|
-| awaembdding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
+| awaembedding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
 | bge-small-zh-v1.5 | 512 | 42.4 ms | 48.8 ms | 0.99981 |
 | bge-base-zh-v1.5 | 768 | 233 ms | 262 ms | 0.99987 |
 | m3e-small | 512 | 42.9 ms | 49.9 ms | 0.99993 |
@@ -171,7 +171,7 @@ nodes:
   node-2:
     embedding:                 # 这个节点跑自己的模型
       provider: local
-      model: awaembdding-v1-flash
+      model: awaembedding-v1-flash
       models_dir: data/models
       endpoint: auto
       auto_download: true
@@ -204,7 +204,7 @@ nodes:
 
 | 模型 | token id | 与参考的余弦 | 最大绝对误差 |
 |---|---|---|---|
-| awaembdding-v1-flash | 完全一致 | 0.9999+ | ≤ 1.6e-3 |
+| awaembedding-v1-flash | 完全一致 | 0.9999+ | ≤ 1.6e-3 |
 | bge-small-zh-v1.5 | 完全一致 | 1.0000000 | 0.000000 |
 | m3e-small | 完全一致 | 1.0000000 | 0.000000 |
 
@@ -216,7 +216,7 @@ awa 的微小偏差来自 `model.pt` 里的 F16 权重与参考路径的 F32 计
 
 | 模型 | 维度 | 层数 | 单条耗时 |
 |---|---|---|---|
-| awaembdding-v1-flash | 256 | 8 | 37.8 ms |
+| awaembedding-v1-flash | 256 | 8 | 37.8 ms |
 | bge-small-zh-v1.5 | 512 | 4 | 49.4 ms |
 | m3e-small | 512 | 4 | 50.2 ms |
 
@@ -224,7 +224,7 @@ awa 的微小偏差来自 `model.pt` 里的 F16 权重与参考路径的 F32 计
 
 ## 怎么选
 
-- **默认 / 低配机器 / 查询要最快** → `awaembdding-v1-flash`。256 维让 BLOB 与余弦计算都减半。
+- **默认 / 低配机器 / 查询要最快** → `awaembedding-v1-flash`。256 维让 BLOB 与余弦计算都减半。
 - **小体积下中文语义最好** → `bge-small-zh-v1.5`，注意查询指令（已自动处理）。
 - **长句、口语化文本** → `m3e-small`，均值池化。
 - **已有向量服务**（bge-m3、text-embedding-3、Qwen embedding 等）→ 保持共用的 `openai` 配置，什么都不用下载。

@@ -12,17 +12,17 @@ The catalog is fixed and ordered — the first entry is the default.
 
 | # | Model ID | Display name | Dim | Pooling | Size | Languages | Open source |
 |---|---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | Chinese | <https://huggingface.co/imgjx/awaembdding-v1-flash> |
+| 1 | `awaembedding-v1-flash` | awaembedding-v1-flash | 256 | mean | 48 MB | Chinese | <https://huggingface.co/imgjx/awaembedding-v1-flash> |
 | 2 | `bge-zh-small` | bge-small-zh-v1.5 | 512 | cls | 95 MB | Chinese, English | <https://huggingface.co/BAAI/bge-small-zh-v1.5> |
 | 3 | `bge-zh-base` | bge-base-zh-v1.5 | 768 | cls | 400 MB | Chinese, English | <https://huggingface.co/BAAI/bge-base-zh-v1.5> |
 | 4 | `m3e` | m3e-small | 512 | mean | 100 MB | Chinese | <https://huggingface.co/moka-ai/m3e-small> |
 | 5 | `m3e-base` | m3e-base | 768 | mean | 400 MB | Chinese | <https://huggingface.co/moka-ai/m3e-base> |
 
-### 1. awaembdding-v1-flash
+### 1. awaembedding-v1-flash
 
 12 M parameters, 256 dimensions, fastest on CPU — the default for a local deployment.
 
-- Open source: <https://huggingface.co/imgjx/awaembdding-v1-flash>
+- Open source: <https://huggingface.co/imgjx/awaembedding-v1-flash>
 - Architecture: Pre-LN bidirectional transformer, fused QKV, masked mean pooling, linear head, mean-centering + whitening.
 - Weights: `model.pt` (PyTorch pickle), parsed by our own reader — no `torch` at runtime.
 - 8 layers, hidden 256, 8 heads, FFN 1664, vocabulary 10,992 (BPE), max 384 tokens.
@@ -71,7 +71,7 @@ Pure Go inference. The binary contains:
 There is **no** Python, ONNX Runtime, libtorch or CGO dependency for inference. A model is just a directory:
 
 ```
-data/models/awaembdding-v1-flash/
+data/models/awaembedding-v1-flash/
 ├── model.pt
 ├── tokenizer.json
 ├── README.md
@@ -119,7 +119,7 @@ At inference each layer is dequantized into a reusable buffer right before the m
 
 | Model | Dim | fp32 | int8 | cos(fp32, int8) |
 |---|---|---|---|---|
-| awaembdding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
+| awaembedding-v1-flash | 256 | 24.9 ms | 30.6 ms | 0.99991 |
 | bge-small-zh-v1.5 | 512 | 42.4 ms | 48.8 ms | 0.99981 |
 | bge-base-zh-v1.5 | 768 | 233 ms | 262 ms | 0.99987 |
 | m3e-small | 512 | 42.9 ms | 49.9 ms | 0.99993 |
@@ -171,7 +171,7 @@ nodes:
   node-2:
     embedding:                 # this node runs its own model
       provider: local
-      model: awaembdding-v1-flash
+      model: awaembedding-v1-flash
       models_dir: data/models
       endpoint: auto
       auto_download: true
@@ -204,7 +204,7 @@ Each model was checked against the reference Python implementation (`encode.py` 
 
 | Model | Token IDs | Cosine vs reference | Max abs diff |
 |---|---|---|---|
-| awaembdding-v1-flash | identical | 0.9999+ | ≤ 1.6e-3 |
+| awaembedding-v1-flash | identical | 0.9999+ | ≤ 1.6e-3 |
 | bge-small-zh-v1.5 | identical | 1.0000000 | 0.000000 |
 | m3e-small | identical | 1.0000000 | 0.000000 |
 
@@ -216,7 +216,7 @@ Single short paragraph, 32 cores, local inference, warm cache excluded:
 
 | Model | Dim | Layers | Time per text |
 |---|---|---|---|
-| awaembdding-v1-flash | 256 | 8 | 37.8 ms |
+| awaembedding-v1-flash | 256 | 8 | 37.8 ms |
 | bge-small-zh-v1.5 | 512 | 4 | 49.4 ms |
 | m3e-small | 512 | 4 | 50.2 ms |
 
@@ -224,7 +224,7 @@ Indexing runs on a background queue, so these numbers show up as throughput rath
 
 ## Choosing a model
 
-- **Default / low-spec nodes / fastest queries** → `awaembdding-v1-flash`. 256 dims halve the BLOB size and the cosine cost.
+- **Default / low-spec nodes / fastest queries** → `awaembedding-v1-flash`. 256 dims halve the BLOB size and the cosine cost.
 - **Best Chinese semantic quality at small size** → `bge-small-zh-v1.5`, mind the query instruction (handled automatically).
 - **Long or conversational text** → `m3e-small` with mean pooling.
 - **Already have a vector service** (bge-m3, text-embedding-3, Qwen embeddings…) → keep the shared `openai` configuration and don't download anything.

@@ -57,10 +57,21 @@ type Crawler struct {
 		lastAt                               time.Time
 	}
 
+	// 常驻抓取的轮次状态：抓取不再「跑完一轮就停」，
+	// 队列耗尽后自动补种、重扫 sitemap、开新一轮，持续发现新内容。
+	round         int64     // 当前轮次（从 1 开始）
+	roundStart    int64     // 本轮开始时的累计 fetched，用于「每轮上限」判定
+	lastSeedAt    time.Time // 上次补种时间，节流用
+	lastSitemapAt time.Time // 上次 sitemap 重扫时间，节流用
+	lastIdleLog   time.Time // 队列空置日志节流
+
 	// 站点权重缓存：原来每页查一次 seeds 表
 	wMu  sync.RWMutex
 	wMap map[string]float64
 	wAt  time.Time
+
+	// 自发现预算：非种子域名已入队页数（dMu 保护）
+	discoveredPages map[string]int
 
 	// 精确内容去重：先查内存集合，未命中再落库核对
 	dMu  sync.Mutex
@@ -179,6 +190,43 @@ func (c *Crawler) LoadSeeds(ctx context.Context) (int, error) {
 	return added, nil
 }
 
+// isSeedDomain 判断域名是否在种子表里（复用 domainWeight 的 60s 缓存）。
+func (c *Crawler) isSeedDomain(ctx context.Context, domain string) bool {
+	c.wMu.RLock()
+	fresh := c.wMap != nil && time.Since(c.wAt) < 60*time.Second
+	c.wMu.RUnlock()
+	if !fresh {
+		c.domainWeight(ctx, domain) // 触发刷新
+	}
+	c.wMu.RLock()
+	defer c.wMu.RUnlock()
+	_, ok := c.wMap[domain]
+	return ok
+}
+
+// discoverBudgetLeft 非种子域名的入队预算：超过 discover_max_pages_per_domain
+// 就不再为该域名入队新链接（已入队的仍会抓完）。
+func (c *Crawler) discoverBudgetLeft(ctx context.Context, domain string) bool {
+	max := c.cfg.Crawler.DiscoverMaxPagesPerDomain
+	if max <= 0 {
+		return true
+	}
+	if c.isSeedDomain(ctx, domain) {
+		return true
+	}
+	c.dMu.Lock()
+	defer c.dMu.Unlock()
+	if c.discoveredPages == nil {
+		c.discoveredPages = map[string]int{}
+	}
+	n := c.discoveredPages[domain]
+	if n >= max {
+		return false
+	}
+	c.discoveredPages[domain] = n + 1
+	return true
+}
+
 func (c *Crawler) domainAllowed(host string) bool {
 	if host == "" {
 		return false
@@ -214,6 +262,8 @@ func (c *Crawler) Run(ctx context.Context) {
 		return
 	}
 	c.running = true
+	c.round = 1
+	c.roundStart = c.stat.fetched
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -343,6 +393,10 @@ func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 		switch {
 		case sent > 0:
 			// 有进展，立即继续
+		case total == 0 && c.inflight.Load() == 0:
+			// 队列耗尽且没有在途任务：常驻模式自动开下一轮
+			c.nextRound(ctx)
+			sleepCtx(ctx, 2*time.Second)
 		case total == 0:
 			sleepCtx(ctx, 250*time.Millisecond)
 		default:
@@ -350,6 +404,78 @@ func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 			sleepCtx(ctx, 15*time.Millisecond)
 		}
 	}
+}
+
+// 轮间冷却与各续轮动作的节流间隔。
+const (
+	roundCooldown  = 30 * time.Second // 单轮抓满后的冷却时间
+	seedRetryEvery = 20 * time.Second // 补种最小间隔
+	sitemapEvery   = 10 * time.Minute // sitemap 重扫最小间隔
+	idleLogEvery   = 5 * time.Minute  // 队列空置日志间隔
+)
+
+// nextRound 在队列耗尽后准备下一轮：补种、按需重扫 sitemap、重置轮计数。
+// 种子页已抓过不会重复入队（url_hash 唯一键），这里补的是配置里新增的种子
+// 与 sitemap 里新出现的文章页，保证抓取可持续发现新内容而不是抓完即止。
+func (c *Crawler) nextRound(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+
+	c.mu.Lock()
+	round := c.round
+	over := c.maxPages.Load() > 0 && c.stat.fetched-c.roundStart >= c.maxPages.Load()
+	needSeed := now.Sub(c.lastSeedAt) >= seedRetryEvery
+	needSitemap := now.Sub(c.lastSitemapAt) >= sitemapEvery
+	if needSeed {
+		c.lastSeedAt = now
+	}
+	if needSitemap {
+		c.lastSitemapAt = now
+	}
+	logIdle := now.Sub(c.lastIdleLog) >= idleLogEvery
+	if logIdle {
+		c.lastIdleLog = now
+	}
+	c.mu.Unlock()
+
+	if logIdle {
+		log.Printf("[crawl] 第 %d 轮队列耗尽，等待新内容（已抓 %d 篇）", round, func() int64 {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.stat.fetched
+		}())
+	}
+
+	// 单轮抓满：冷却后再开新一轮，避免对同一批站点连续施压
+	if over {
+		log.Printf("[crawl] 第 %d 轮达到单轮上限 %d 篇，%s 后开新一轮", round, c.maxPages.Load(), roundCooldown)
+		sleepCtx(ctx, roundCooldown)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+
+	// 卡在 fetching 的任务（上次进程中断遗留）复位回队列
+	c.frontier.ResetStuck(ctx, 5*time.Minute)
+
+	if needSeed {
+		if n, err := c.LoadSeeds(ctx); err != nil {
+			log.Printf("[crawl] 补种失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[crawl] 补种入队 %d 条", n)
+		}
+	}
+	if needSitemap {
+		// StartSitemapScan 自带防重入；sm.loaded 保证只查一次库，重扫只发现新 URL
+		c.StartSitemapScan(nil)
+	}
+
+	c.mu.Lock()
+	c.round++
+	c.roundStart = c.stat.fetched
+	c.mu.Unlock()
 }
 
 var debugDispatch = os.Getenv("QZ_DEBUG_DISPATCH") != ""
@@ -363,13 +489,16 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
+// overLimit 判断本轮抓取量是否达到上限。
+// maxPagesPerRun 是「每轮」上限：常驻模式下达到后冷却片刻即开新一轮，
+// 而不是停在那里等人手动重启。
 func (c *Crawler) overLimit() bool {
 	max := c.maxPages.Load()
 	if max <= 0 {
 		return false
 	}
 	c.mu.Lock()
-	n := c.stat.fetched
+	n := c.stat.fetched - c.roundStart
 	c.mu.Unlock()
 	return n >= max
 }
@@ -444,7 +573,19 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 			if !c.domainAllowed(h) {
 				continue
 			}
-			tasks = append(tasks, Task{URL: link, URLHash: URLHash(link), Domain: h, Depth: seedsDepth, Priority: 10})
+			depth := seedsDepth
+			if h != t.Domain {
+				// 站外链接：已是新域名首见时重置 depth 当新种子对待（否则外站
+				// 链接到达时 depth 早已耗尽，只能抓单页，域名自发现形同虚设），
+				// 同时受每域名入队预算约束，防止扩散到低质站点后失控。
+				if !c.discoverBudgetLeft(ctx, h) {
+					continue
+				}
+				if !c.isSeedDomain(ctx, h) {
+					depth = 0
+				}
+			}
+			tasks = append(tasks, Task{URL: link, URLHash: URLHash(link), Domain: h, Depth: depth, Priority: 10})
 		}
 		if n, _ := c.frontier.Enqueue(ctx, c.prepareTasks(tasks)); n > 0 {
 			c.mu.Lock()
@@ -606,18 +747,21 @@ func (c *Crawler) Stats() map[string]interface{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return map[string]interface{}{
-		"running":    c.running,
-		"fetched":    c.stat.fetched,
-		"indexed":    c.stat.indexed,
-		"failed":     c.stat.failed,
-		"discovered": c.stat.discovered,
-		"skipped":    c.stat.skipped,
-		"duplicated": c.stat.duplicated,
-		"inflight":   c.inflight.Load(),
+		"running":     c.running,
+		"fetched":     c.stat.fetched,
+		"indexed":     c.stat.indexed,
+		"failed":      c.stat.failed,
+		"discovered":  c.stat.discovered,
+		"skipped":     c.stat.skipped,
+		"duplicated":  c.stat.duplicated,
+		"inflight":    c.inflight.Load(),
 		"concurrency": c.concLimit.Load(),
-		"last_error": c.stat.lastErr,
-		"last_at":    c.stat.lastAt,
-		"mode":       c.cfg.Crawler.Mode,
+		"last_error":  c.stat.lastErr,
+		"last_at":     c.stat.lastAt,
+		"mode":        c.cfg.Crawler.Mode,
+		"round":       c.round,
+		"round_done":  c.stat.fetched - c.roundStart, // 本轮已抓
+		"round_max":   c.maxPages.Load(),             // 每轮上限
 	}
 }
 

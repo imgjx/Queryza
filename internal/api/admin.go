@@ -125,11 +125,26 @@ func (s *Server) aOverview(w http.ResponseWriter, r *http.Request) {
 		"node_id":       s.cfg.Cluster.NodeID,
 		"uptime":        fmtDuration(time.Since(s.startAt)),
 		"search_mode":   searchMode(s.cfg),
+		"hot_cache":     s.hotCacheStats(),
 		"query_avg_ms":  avgLat,
 		"query_max_ms":  p95Lat,
 		"query_zero":    zeroHit,
 		"shards":        s.master.ShardPolicies(ctx),
 	})
+}
+
+// hotCacheStats 本节点热门查询保活缓存的实时状态（被动加载，条数由配置决定）。
+func (s *Server) hotCacheStats() map[string]interface{} {
+	max := s.cfg.Limits.MaxHotCache
+	if s.cache == nil {
+		return map[string]interface{}{"count": 0, "max": max}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return map[string]interface{}{
+		"count": s.cache.HotQueryCount(ctx, s.cfg.Cluster.NodeID),
+		"max":   max,
+	}
 }
 
 func searchMode(c *config.Config) string {
@@ -267,11 +282,12 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 				"max_pages_per_run":      s.cfg.Crawler.MaxPagesPerRun,
 				"max_db_docs":            s.cfg.Limits.MaxDBDocsPerNode,
 				"max_redis_docs":         s.cfg.Limits.MaxRedisDocs,
+				"max_hot_cache":          s.cfg.Limits.MaxHotCache,
 				"mode":                   s.cfg.Crawler.Mode,
 				"proxy_group":            s.cfg.Crawler.ProxyGroup,
 				"shard_docs":             s.cfg.Cluster.ShardDocsPerNode,
 			},
-			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "embedding"},
+			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "max_hot_cache", "embedding"},
 			"self_id":            s.cfg.Cluster.NodeID,
 			"models":             s.embeddingModels(),
 			"quant_modes":        embedding.QuantModes,

@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"sort"
 	"time"
@@ -21,8 +20,8 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 
 	// 词项 df
 	type termInfo struct {
-		df  int
-		idf float64
+		df   int
+		idf  float64
 		auto []index.Posting
 	}
 	infos := make([]termInfo, 0, len(tokens))
@@ -151,11 +150,8 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 	}
 	res := &Result{Query: query, Tokens: tokens, Mode: mode, Total: total,
 		TookMS: int(time.Since(start).Milliseconds()), Hits: hits, NodeID: s.nodeID}
-	if s.cache != nil && allow == nil {
-		if b, err := json.Marshal(res); err == nil {
-			s.cache.SetJSON(ctx, ck, b, 60*time.Second)
-		}
-		s.cache.IncrHot(ctx, query)
+	if allow == nil {
+		s.storeResult(ctx, ck, query, res)
 	}
 	return res, nil
 }

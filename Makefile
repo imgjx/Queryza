@@ -11,7 +11,8 @@ all: build
 algo:
 	cd algo && $(CXX) $(CXXFLAGS) -c qzalgo.cpp -o qzalgo.o
 	cd algo && $(CXX) $(CXXFLAGS) -c qzhnsw.cpp -o qzhnsw.o
-	cd algo && ar rcs libqzalgo.a qzalgo.o qzhnsw.o
+	cd algo && $(CXX) $(CXXFLAGS) -c qztfm.cpp -o qztfm.o
+	cd algo && ar rcs libqzalgo.a qzalgo.o qzhnsw.o qztfm.o
 	@echo "built algo/libqzalgo.a"
 
 build: algo
@@ -29,4 +30,4 @@ dist: build
 	@bash scripts/dist.sh $(VERSION) $$(go env GOARCH)
 
 clean:
-	rm -rf bin dist algo/libqzalgo.so algo/libqzalgo.a algo/qzalgo.o algo/qzhnsw.o
+	rm -rf bin dist algo/libqzalgo.so algo/libqzalgo.a algo/qzalgo.o algo/qzhnsw.o algo/qztfm.o

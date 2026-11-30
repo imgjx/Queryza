@@ -43,12 +43,16 @@ crawler:
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
   timeout_sec: 10
   max_depth: 2
+  # 每轮抓取上限：常驻模式下达到后冷却 30s 自动开新一轮（不再是总上限）
   max_pages_per_run: 2000
+  # 自发现的新域名（非种子）每域名入队预算，防止扩散失控；种子域名不受限
+  discover_max_pages_per_domain: 50
   concurrency: 24
   respect_robots: true
   per_domain_interval_ms: 400   # 同域请求最小间隔，防 429
   seed_file: seeds/seeds.json
-  auto_start: false
+  # 常驻抓取：启动即抓，队列耗尽自动补种 / 重扫 sitemap 开下一轮，无需手动启动
+  auto_start: true
   # sitemap 自动发现：启动抓取后先读 robots.txt / sitemap.xml，把站点地图里的 URL 灌进队列
   sitemap: true
   sitemap_max_urls: 3000      # 每个域名最多入队多少条
@@ -108,11 +112,11 @@ embedding:
   # openai：接口地址 / 密钥 / 模型名 / 维度
   base_url: "https://api.openai.com/v1"
   api_key: ""
-  model: "awaembdding-v1-flash"
+  model: "awaembedding-v1-flash"
   dim: 256
   timeout_sec: 20
   # local：内置模型目录五个，顺序固定（第一个为主推）
-  #   awaembdding-v1-flash（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）
+  #   awaembedding-v1-flash（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）
   models_dir: data/models
   threads: 8              # 0 = GOMAXPROCS
   endpoint: auto          # auto（先官方后镜像）| official | mirror
@@ -129,6 +133,8 @@ limits:
   # HNSW 向量索引条数上限（另受 768MB 内存预算约束）
   max_vectors: 100000
   max_redis_docs: 20000
+  # 热门查询保活缓存条数（被动写入、LRU 淘汰；0 关闭），可按节点覆盖
+  max_hot_cache: 500
   max_redis_hot: 200
   crawl_queue_max: 500000
   # 内存倒排索引的文档上限：2900 篇约占 150MB，超过则检索回落到 SQL

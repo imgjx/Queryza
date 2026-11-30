@@ -33,8 +33,8 @@ type ModelSpec struct {
 // Catalog 内置模型。顺序固定，第一个是主推模型（awa）。
 var Catalog = []ModelSpec{
 	{
-		ID: "awaembdding-v1-flash", Name: "awaembedding-v1-flash",
-		Repo: "imgjx/awaembdding-v1-flash", URL: "https://huggingface.co/imgjx/awaembdding-v1-flash",
+		ID: "awaembedding-v1-flash", Name: "awaembedding-v1-flash",
+		Repo: "imgjx/awaembedding-v1-flash", URL: "https://huggingface.co/imgjx/awaembedding-v1-flash",
 		Arch: "awa", Dim: 256, Pooling: "mean",
 		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
 		SizeMB:    48,
@@ -101,7 +101,7 @@ func ResolveModel(id string) *ModelSpec {
 	}
 	// 常见别名
 	switch norm(id) {
-	case "awa", "awaembedding", "awaembeddingv1flash", "awaembddingv1flash", "flash":
+	case "awa", "awaembeddingv1flash", "flash":
 		return &Catalog[0]
 	case "bge", "bgezh", "bgesmall", "bgezhsmall", "bgesmallzhv15":
 		return &Catalog[1]

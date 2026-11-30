@@ -24,7 +24,7 @@ func benchModel(b *testing.B, id, dir string) {
 }
 
 func BenchmarkAwa(b *testing.B) {
-	benchModel(b, "awaembdding-v1-flash", "/workspace/queryza/data/models/awaembdding-v1-flash")
+	benchModel(b, "awaembedding-v1-flash", "/workspace/queryza/data/models/awaembedding-v1-flash")
 }
 
 func BenchmarkBGE(b *testing.B) {

@@ -1,6 +1,6 @@
 # Queryza
 
-分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序 Go，检索算法 C++，存储 MySQL + Redis，管理后台 Vue 3。
+分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++，存储 MySQL + Redis，管理后台 Vue 3。
 
 当前版本 **v0.1.3**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
@@ -59,7 +59,8 @@
 - **域名多副本**：每个域名分配 `replica_factor` 个节点（默认 1），其中一个为**主副本**，负责抓取与入库；检索只向主副本要结果，避免同一文档被多节点重复召回。
 - **故障接管**：主副本离线时，主节点先到持有该域名副本的节点代查（对调用方无感），心跳超时后自动把副本提为主副本。
 - **再均衡**：新节点加入后，把主副本从最忙的节点挪一部分给最闲的节点，同时补齐副本数。
-- **冷热分离**：冷数据落 MySQL；热数据/查询结果/热词落 Redis。
+- **冷热分离**：冷数据落 MySQL；Redis 只放临时数据——热搜词、短 TTL 查询结果与**热门查询缓存**（一天内被搜到 ≥3 次的查询结果被动转入保活缓存，超过 `limits.max_hot_cache` 按「最久没人查」淘汰，支持节点独立配置）。Redis 永远不做数据库的替代，全量数据只在 MySQL。
+- **常驻抓取**：服务启动即抓、永不自停（`crawler.auto_start` 默认开）。队列耗尽后自动补种、重扫 sitemap（每 10 分钟）并开下一轮；`max_pages_per_run` 是「每轮上限」，轮间冷却 30 秒。
 - **节点鉴权**：节点与主节点之间的 `/internal/*` 接口全部走 HMAC-SHA256 签名，密钥一节点一把，未注册或已禁用的节点直接 403。
 - **中心调度单点**：主节点负责节点注册、心跳、域名分配与检索 fan-out；主节点不可用时集群无法调度（设计如此，后续可加主备）。
 
@@ -80,7 +81,7 @@ query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN�
 
 | # | 模型 | 维度 | 体积 | 池化 | 语言 | 开源地址 |
 |---|---|---|---|---|---|---|
-| 1 | `awaembdding-v1-flash` | 256 | 48 MB | mean | 中文 | [huggingface.co/imgjx/awaembdding-v1-flash](https://huggingface.co/imgjx/awaembdding-v1-flash) |
+| 1 | `awaembedding-v1-flash` | 256 | 48 MB | mean | 中文 | [huggingface.co/imgjx/awaembedding-v1-flash](https://huggingface.co/imgjx/awaembedding-v1-flash) |
 | 2 | `bge-small-zh-v1.5` | 512 | 95 MB | cls | 中 / 英 | [huggingface.co/BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) |
 | 3 | `bge-base-zh-v1.5` | 768 | 400 MB | cls | 中 / 英 | [huggingface.co/BAAI/bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) |
 | 4 | `m3e-small` | 512 | 100 MB | mean | 中文 | [huggingface.co/moka-ai/m3e-small](https://huggingface.co/moka-ai/m3e-small) |
@@ -110,7 +111,7 @@ nodes:
   node-2:
     embedding:                 # 该节点不共用，独立配置
       provider: local
-      model: awaembdding-v1-flash
+      model: awaembedding-v1-flash
       models_dir: data/models
       endpoint: auto           # auto | official | mirror
       auto_download: true
@@ -166,7 +167,7 @@ nodes:
 3. 遇到 `<sitemapindex>` 递归取子地图（最多 `sitemap_max_files` 个，支持 `.xml.gz`）；
 4. 只收同站点、像正文页的 URL，每域名上限 `sitemap_max_urls`，入队优先级高于普通扩散链接。
 
-`crawler.sitemap: true` 时，每次启动抓取会自动扫一遍；也可以在后台「任务控制 → 扫描 sitemap」手动触发。
+`crawler.sitemap: true` 时抓取启动会自动扫一遍；常驻模式下每 10 分钟自动重扫，新发布的文章会持续进库；也可以在后台「任务控制 → 扫描 sitemap」手动触发。
 同一块面板会显示最近一次结果：域名、文件数、发现 URL、已入队、跳过、失败与耗时。
 
 ## 目录
@@ -249,7 +250,7 @@ make dist          # 生成 dist/queryza-<version>-linux-amd64.tar.gz
 浏览器打开终端打印的 `http://127.0.0.1:8080/qz-xxxxxxxx`，登录后可：
 
 - 查看索引规模、抓取进度、节点状态
-- 启动/停止抓取、手动入队 URL
+- 手动入队 URL（抓取本身常驻自动运行）
 - 管理种子站点
 - 搜索测试（分词、BM25、向量分、来源、关键词高亮、分页、联想）
 - 文档库（按节点分组查看，服务端分页，不会一次拉全量）
@@ -461,7 +462,7 @@ nodes:
 | 副本 | 每个域名 1 主 1 副；主副本宕机后由副本代查，结果不中断 |
 | 鉴权 | 无签名 / 伪造签名 / 未注册节点均返回 401 |
 | 规则命中 | cnblogs、ithome、infoq、jianshu、douban、sspai 等按各自规则抽取 |
-| 向量 | `awaembdding-v1-flash` 本地推理，256 维 int8，3467 篇全部完成向量化；HNSW 建图 0.6 s，500 候选召回 0.57 ms，缓存命中端到端约 7ms |
+| 向量 | `awaembedding-v1-flash` 本地推理，256 维 int8，3467 篇全部完成向量化；HNSW 建图 0.6 s，500 候选召回 0.57 ms，缓存命中端到端约 7ms |
 
 ### 性能（0.1.1 优化后）
 

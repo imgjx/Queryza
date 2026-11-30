@@ -98,7 +98,12 @@ type CrawlerConfig struct {
 	AllowDomains        []string          `yaml:"allow_domains"`
 	BlockDomains        []string          `yaml:"block_domains"`
 	SeedFile            string            `yaml:"seed_file"`
-	AutoStart           bool              `yaml:"auto_start"`
+	// DiscoverMaxPagesPerDomain 链接自发现的新域名（非种子）每域名入队预算，
+	// 防止扩散到低质站点后失控；种子域名不受限。0 表示不限制。
+	DiscoverMaxPagesPerDomain int `yaml:"discover_max_pages_per_domain"`
+	// AutoStart 启动即常驻抓取（默认开）：队列耗尽后自动补种、重扫 sitemap、开下一轮，
+	// 不需要再手动点「启动抓取」。max_pages_per_run 从「总上限」变为「每轮上限」。
+	AutoStart bool `yaml:"auto_start"`
 
 	// Sitemap 自动发现：抓取开始后先读 robots.txt / sitemap.xml，把站点地图里的 URL 灌进队列
 	Sitemap           bool `yaml:"sitemap" json:"sitemap"`
@@ -171,7 +176,10 @@ type LimitsConfig struct {
 	MaxDBDocsPerNode int `yaml:"max_db_docs_per_node" json:"max_db_docs_per_node"`
 	MaxRedisDocs     int `yaml:"max_redis_docs" json:"max_redis_docs"`
 	MaxRedisHot      int `yaml:"max_redis_hot" json:"max_redis_hot"`
-	CrawlQueueMax    int `yaml:"crawl_queue_max" json:"crawl_queue_max"`
+	// MaxHotCache 本节点「热门查询保活缓存」的最大条数（Redis）。
+	// 热门查询的结果被动写入，命中续保活，超限淘汰最久没人查的；0 表示关闭。
+	MaxHotCache   int `yaml:"max_hot_cache" json:"max_hot_cache"`
+	CrawlQueueMax int `yaml:"crawl_queue_max" json:"crawl_queue_max"`
 	// MaxMemDocs 内存倒排索引的文档上限；超过则检索回落 SQL
 	MaxMemDocs int `yaml:"max_mem_docs" json:"max_mem_docs"`
 	// MaxVectors HNSW 向量索引的向量条数上限（另受 768MB 内存上限约束）
@@ -187,7 +195,9 @@ type NodeOverride struct {
 	Headers        map[string]string `yaml:"headers" json:"headers,omitempty"`
 	MaxDBDocs      *int              `yaml:"max_db_docs" json:"max_db_docs,omitempty"`
 	MaxRedisDocs   *int              `yaml:"max_redis_docs" json:"max_redis_docs,omitempty"`
-	Mode           *string           `yaml:"mode" json:"mode,omitempty"`
+	// MaxHotCache 本节点热门查询缓存条数；0 表示继承全局
+	MaxHotCache *int    `yaml:"max_hot_cache" json:"max_hot_cache,omitempty"`
+	Mode        *string `yaml:"mode" json:"mode,omitempty"`
 	// Concurrency 本节点抓取并发（线程数）；0 表示继承全局
 	Concurrency *int `yaml:"concurrency" json:"concurrency,omitempty"`
 	// PerDomainIntervalMS 本节点同域请求最小间隔（毫秒）
@@ -216,6 +226,7 @@ func defaults() *Config {
 		Crawler: CrawlerConfig{
 			Enabled: true, Mode: "targeted", TimeoutSec: 15, MaxDepth: 2, MaxPagesPerRun: 200,
 			Concurrency: 8, RespectRobots: true, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			AutoStart: true, DiscoverMaxPagesPerDomain: 50,
 			Sitemap: true, SitemapMaxURLs: 3000, SitemapMaxFiles: 20, SitemapMaxDomains: 200,
 			DefaultHeaders: map[string]string{
 				"User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36",
@@ -233,7 +244,7 @@ func defaults() *Config {
 			Model: "text-embedding-3-small", Dim: 1536, Timeout: 20,
 			ModelsDir: "data/models", Endpoint: "auto", AutoDownload: true, AutoBackfill: true, BatchSize: 8,
 		},
-		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, CrawlQueueMax: 500000, MaxMemDocs: 200000, MaxVectors: 100000},
+		Limits: LimitsConfig{MaxDBDocsPerNode: 1000000, MaxRedisDocs: 20000, MaxRedisHot: 200, MaxHotCache: 500, CrawlQueueMax: 500000, MaxMemDocs: 200000, MaxVectors: 100000},
 		Nodes:  map[string]NodeOverride{},
 	}
 }
@@ -400,6 +411,9 @@ func (c *Config) ApplyValues(o NodeOverride) {
 	}
 	if o.MaxRedisDocs != nil {
 		c.Limits.MaxRedisDocs = *o.MaxRedisDocs
+	}
+	if o.MaxHotCache != nil && *o.MaxHotCache >= 0 {
+		c.Limits.MaxHotCache = *o.MaxHotCache
 	}
 	if o.Concurrency != nil && *o.Concurrency > 0 {
 		c.Crawler.Concurrency = *o.Concurrency

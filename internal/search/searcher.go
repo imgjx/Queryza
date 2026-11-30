@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"queryza/internal/algo"
@@ -25,10 +26,26 @@ type Searcher struct {
 	nodeID   string
 	mem      *index.MemIndex
 	vec      *index.VecIndex
+	// hotMax 热门查询保活缓存容量（条数），0 关闭；节点独立配置可覆盖并热生效
+	hotMax atomic.Int64
 }
 
+// hotQueryMin 是「热门」的门槛：同一查询当天被搜到第 hotQueryMin 次时，
+// 它的结果才会被被动写进保活缓存——冷门查询不占缓存空间。
+const hotQueryMin = 3
+
 func New(db *store.DB, cache *store.Cache, cfg config.SearchConfig, embedder *index.Embedder, nodeID string) *Searcher {
-	return &Searcher{db: db, cache: cache, cfg: cfg, embedder: embedder, nodeID: nodeID}
+	s := &Searcher{db: db, cache: cache, cfg: cfg, embedder: embedder, nodeID: nodeID}
+	s.hotMax.Store(500)
+	return s
+}
+
+// SetHotCacheMax 设置热门查询缓存容量（后台按节点调整后热生效）。
+func (s *Searcher) SetHotCacheMax(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	s.hotMax.Store(n)
 }
 
 // SetMemIndex 挂载内存倒排索引；就绪后检索走内存，否则回落 SQL。
@@ -96,6 +113,14 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	ck := "qz:q:" + hashHex(s.nodeID+"|"+query+"|"+fmt.Sprint(topK))
 	// 带域名过滤时结果依赖副本分配，不走共享缓存
 	if s.cache != nil && allow == nil {
+		// 先查热门查询保活缓存（被动写入、命中续保活），再查 60 秒短缓存
+		if b, ok := s.cache.HotQueryGet(ctx, s.nodeID, ck); ok {
+			var r Result
+			if json.Unmarshal(b, &r) == nil {
+				r.Cached = true
+				return &r, nil
+			}
+		}
 		if b, ok := s.cache.GetJSON(ctx, ck); ok {
 			var r Result
 			if json.Unmarshal(b, &r) == nil {
@@ -200,13 +225,27 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	}
 
 	res := &Result{Query: query, Tokens: tokens, Mode: mode, Total: total, TookMS: int(time.Since(start).Milliseconds()), Hits: hits, NodeID: s.nodeID}
-	if s.cache != nil && allow == nil {
-		if b, err := json.Marshal(res); err == nil {
-			s.cache.SetJSON(ctx, ck, b, 60*time.Second)
-		}
-		s.cache.IncrHot(ctx, query)
+	if allow == nil {
+		s.storeResult(ctx, ck, query, res)
 	}
 	return res, nil
+}
+
+// storeResult 写两级缓存：60 秒短缓存人人有份；保活缓存只收热门查询——
+// 同一查询当天被搜到第 hotQueryMin 次，结果才被动转入长存，超过容量由 Redis
+// 按「最久没人查」淘汰。全量数据永远只在 MySQL，Redis 不做数据库的替代。
+func (s *Searcher) storeResult(ctx context.Context, ck, query string, res *Result) {
+	if s.cache == nil {
+		return
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+	s.cache.SetJSON(ctx, ck, b, 60*time.Second)
+	if s.hotMax.Load() > 0 && s.cache.IncrHot(ctx, query) >= hotQueryMin {
+		s.cache.HotQueryPut(ctx, s.nodeID, ck, b, s.hotMax.Load())
+	}
 }
 
 func (s *Searcher) loadHits(ctx context.Context, ids []int64, cand, kw, vec map[int64]float64, tokens []string, allow map[string]bool) ([]store.SearchHit, error) {
@@ -254,7 +293,7 @@ func (s *Searcher) loadHits(ctx context.Context, ids []int64, cand, kw, vec map[
 		hits = append(hits, store.SearchHit{
 			DocID: id, URL: url, Title: title, Domain: domain,
 			Snippet: snippet(content, tokens, s.cfg.SnippetLen),
-			Score: round4(score), BM25: round4(kw[id]), Vector: round4(vec[id]),
+			Score:   round4(score), BM25: round4(kw[id]), Vector: round4(vec[id]),
 			SiteWeight: site, FetchedAt: fetched.Format("2006-01-02 15:04"), Source: src,
 		})
 	}

@@ -27,7 +27,7 @@ func loadRef(t *testing.T) refFile {
 
 func TestAwaTokenizer(t *testing.T) {
 	r := loadRef(t)
-	tok, err := LoadTokenizer("/workspace/queryza/data/models/awaembdding-v1-flash/tokenizer.json")
+	tok, err := LoadTokenizer("/workspace/queryza/data/models/awaembedding-v1-flash/tokenizer.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,12 +47,12 @@ func TestAwaTokenizer(t *testing.T) {
 
 func TestAwaEncode(t *testing.T) {
 	r := loadRef(t)
-	spec := ResolveModel("awaembdding-v1-flash")
-	enc, _, err := newEncoder("/workspace/queryza/data/models/awaembdding-v1-flash", spec, 4, "off")
+	spec := ResolveModel("awaembedding-v1-flash")
+	enc, _, err := newEncoder("/workspace/queryza/data/models/awaembedding-v1-flash", spec, 4, "off")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := LoadTokenizer("/workspace/queryza/data/models/awaembdding-v1-flash/tokenizer.json")
+	tok, err := LoadTokenizer("/workspace/queryza/data/models/awaembedding-v1-flash/tokenizer.json")
 	if err != nil {
 		t.Fatal(err)
 	}

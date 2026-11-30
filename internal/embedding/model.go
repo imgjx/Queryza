@@ -17,78 +17,19 @@ type encoder interface {
 
 // ---------- 张量运算 ----------
 
-// dequantRows 把 int8 权重按行还原为 float32。
-// 只对当前这一层的矩阵做，峰值内存是一个矩阵，常驻权重仍保持 1/4 大小。
+// dequantInto 把量化权重（int8 分块 / int8 按行 / int4 打包）按行区间还原为
+// float32。只对当前这一层的矩阵做，峰值内存是一个矩阵，常驻权重仍保持量化大小。
+// 内核在 algo/qztfm.cpp（qz_dequant_range），并行由本侧按行分块。
 func dequantInto(out []float32, q *QTensor, threads int) {
 	rows, cols := q.Shape[0], q.Shape[1]
 	if threads < 1 {
 		threads = 1
 	}
-	if q.Bits == 4 {
-		dequant4(out, q, threads)
+	if len(q.Data) == 0 || len(q.Scale) == 0 || len(out) < rows*cols {
 		return
 	}
-	if q.Block <= 0 {
-		// 按行量化（模型自带）
-		parallelFor(rows, threads, func(r0, r1 int) {
-			for r := r0; r < r1; r++ {
-				sc := q.Scale[r]
-				dst := out[r*cols : (r+1)*cols]
-				src := q.Data[r*cols : (r+1)*cols]
-				for i, v := range src {
-					dst[i] = float32(v) * sc
-				}
-			}
-		})
-		return
-	}
-	block := q.Block
-	nb := (cols + block - 1) / block
 	parallelFor(rows, threads, func(r0, r1 int) {
-		for r := r0; r < r1; r++ {
-			dst := out[r*cols : (r+1)*cols]
-			src := q.Data[r*cols : (r+1)*cols]
-			for b := 0; b < nb; b++ {
-				lo := b * block
-				hi := lo + block
-				if hi > cols {
-					hi = cols
-				}
-				sc := q.Scale[r*nb+b]
-				for i := lo; i < hi; i++ {
-					dst[i] = float32(src[i]) * sc
-				}
-			}
-		}
-	})
-}
-
-// dequant4 还原 4bit 打包权重：每字节两个值，低 4 位在前，值域 [-8,7]。
-func dequant4(out []float32, q *QTensor, threads int) {
-	rows, cols := q.Shape[0], q.Shape[1]
-	half := (cols + 1) / 2
-	block := q.Block
-	nb := (cols + block - 1) / block
-	parallelFor(rows, threads, func(r0, r1 int) {
-		for r := r0; r < r1; r++ {
-			dst := out[r*cols : (r+1)*cols]
-			src := q.Data[r*half : (r+1)*half]
-			for b := 0; b < nb; b++ {
-				lo := b * block
-				hi := lo + block
-				if hi > cols {
-					hi = cols
-				}
-				sc := q.Scale[r*nb+b]
-				for i := lo; i < hi; i += 2 {
-					v := byte(src[i/2])
-					dst[i] = float32(int(v&0x0F)-8) * sc
-					if i+1 < hi {
-						dst[i+1] = float32(int(v>>4)-8) * sc
-					}
-				}
-			}
-		}
+		cDequant(out, q, r0, r1)
 	})
 }
 
@@ -113,88 +54,47 @@ func linear(x []float32, rows, in int, w *Tensor, b *Tensor, threads int) []floa
 		dequantInto(wd, w.Q, threads)
 		defer w.pool.Put(&wd)
 	}
+	var biasData []float32
+	if b != nil {
+		biasData = b.Data
+	}
 	if rows >= threads {
+		// 按行切给 C 内核（qz_linear_range）：8 路展开点积，-O3 下编译器自动向量化
 		parallelFor(rows, threads, func(r0, r1 int) {
-			for r := r0; r < r1; r++ {
-				xr := x[r*in : (r+1)*in]
-				or := out[r*outDim : (r+1)*outDim]
-				for o := 0; o < outDim; o++ {
-					wr := wd[o*in : (o+1)*in]
-					var s float32
-					k := 0
-					for ; k+8 <= in; k += 8 {
-						s += xr[k]*wr[k] + xr[k+1]*wr[k+1] + xr[k+2]*wr[k+2] + xr[k+3]*wr[k+3] +
-							xr[k+4]*wr[k+4] + xr[k+5]*wr[k+5] + xr[k+6]*wr[k+6] + xr[k+7]*wr[k+7]
-					}
-					for ; k < in; k++ {
-						s += xr[k] * wr[k]
-					}
-					if b != nil {
-						s += b.Data[o]
-					}
-					or[o] = s
-				}
-			}
+			cLinear(out, x, wd, biasData, r0, r1, in, outDim)
 		})
 		return out
 	}
-	// 按输出维度切分
-	parallelFor(outDim, threads, func(o0, o1 int) {
-		for r := 0; r < rows; r++ {
-			xr := x[r*in : (r+1)*in]
-			or := out[r*outDim : (r+1)*outDim]
-			for o := o0; o < o1; o++ {
-				wr := wd[o*in : (o+1)*in]
-				var s float32
-				k := 0
-				for ; k+8 <= in; k += 8 {
-					s += xr[k]*wr[k] + xr[k+1]*wr[k+1] + xr[k+2]*wr[k+2] + xr[k+3]*wr[k+3] +
-						xr[k+4]*wr[k+4] + xr[k+5]*wr[k+5] + xr[k+6]*wr[k+6] + xr[k+7]*wr[k+7]
-				}
-				for ; k < in; k++ {
-					s += xr[k] * wr[k]
-				}
-				if b != nil {
-					s += b.Data[o]
-				}
-				or[o] = s
-			}
-		}
-	})
+	// 行数太少（如池化后的 1×d 头投影）：切列保并行度的收益抵不过编排开销，
+	// 直接整块交给 C 内核一次算完
+	cLinear(out, x, wd, biasData, 0, rows, in, outDim)
 	return out
 }
 
+// layerNorm 内核在 algo/qztfm.cpp；逐行独立，按行分块并行。
 func layerNorm(x []float32, rows, d int, w, b *Tensor, eps float64) {
 	parallelFor(rows, runtime.GOMAXPROCS(0), func(r0, r1 int) {
-		for r := r0; r < r1; r++ {
-			row := x[r*d : (r+1)*d]
-			var mean float32
-			for _, v := range row {
-				mean += v
-			}
-			mean /= float32(d)
-			var variance float32
-			for _, v := range row {
-				diff := v - mean
-				variance += diff * diff
-			}
-			variance /= float32(d)
-			inv := float32(1 / math.Sqrt(float64(variance)+eps))
-			for i, v := range row {
-				row[i] = (v-mean)*inv*w.Data[i] + b.Data[i]
-			}
-		}
+		cLayerNorm(x, w.Data, b.Data, r0, r1, d, eps)
 	})
 }
 
+// geluInPlace 逐元素 erf 较贵，按块并行交给 C 内核。
 func geluInPlace(x []float32) {
-	const invSqrt2 = 0.70710678118654752440
-	for i, v := range x {
-		x[i] = 0.5 * v * (1 + float32(math.Erf(float64(v)*invSqrt2)))
+	threads := runtime.GOMAXPROCS(0)
+	if threads < 1 {
+		threads = 1
 	}
+	if len(x) < 4096 {
+		cGelu(x, 0, len(x))
+		return
+	}
+	parallelFor(len(x), threads, func(i0, i1 int) {
+		cGelu(x, i0, i1)
+	})
 }
 
-// selfAttention 输入 [T, 3*d]，输出 [T, d]；按头并行。
+// selfAttention 输入 [T, 3*d]，输出 [T, d]；双向注意力，按头并行到 C 内核
+// （qz_attention_heads：QK^T + softmax + 加权 V）。
 func selfAttention(qkv []float32, T, heads, headDim, threads int) []float32 {
 	d := heads * headDim
 	out := make([]float32, T*d)
@@ -202,39 +102,7 @@ func selfAttention(qkv []float32, T, heads, headDim, threads int) []float32 {
 		threads = 1
 	}
 	parallelFor(heads, threads, func(h0, h1 int) {
-		scores := make([]float32, T*T)
-		for h := h0; h < h1; h++ {
-			qOff := h * headDim
-			kOff := d + h*headDim
-			vOff := 2*d + h*headDim
-			scale := float32(1 / math.Sqrt(float64(headDim)))
-			for i := 0; i < T; i++ {
-				qi := qkv[i*3*d+qOff : i*3*d+qOff+headDim]
-				row := scores[i*T : (i+1)*T]
-				for j := 0; j < T; j++ {
-					kj := qkv[j*3*d+kOff : j*3*d+kOff+headDim]
-					var s float32
-					for x := 0; x < headDim; x++ {
-						s += qi[x] * kj[x]
-					}
-					row[j] = s * scale
-				}
-				softmaxInPlace(row)
-			}
-			for i := 0; i < T; i++ {
-				orow := out[i*d+h*headDim : i*d+h*headDim+headDim]
-				for j := 0; j < T; j++ {
-					p := scores[i*T+j]
-					if p == 0 {
-						continue
-					}
-					vj := qkv[j*3*d+vOff : j*3*d+vOff+headDim]
-					for x := 0; x < headDim; x++ {
-						orow[x] += p * vj[x]
-					}
-				}
-			}
-		}
+		cAttention(qkv, out, T, d, headDim, h0, h1)
 	})
 	return out
 }
@@ -279,13 +147,7 @@ func l2norm(v []float32) {
 func vecMat(v []float32, w *Tensor) []float32 {
 	d := len(v)
 	out := make([]float32, d)
-	for i := 0; i < d; i++ {
-		vi := v[i]
-		row := w.Data[i*d : (i+1)*d]
-		for j := 0; j < d; j++ {
-			out[j] += vi * row[j]
-		}
-	}
+	cVecMat(v, w.Data, out)
 	return out
 }
 
