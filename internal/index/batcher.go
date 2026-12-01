@@ -175,11 +175,18 @@ func (ix *Indexer) indexBatch(ctx context.Context, reqs []*batchReq) error {
 			 http_status=VALUES(http_status),fetched_at=VALUES(fetched_at),content_hash=VALUES(content_hash),
 			 simhash=VALUES(simhash),site_weight=VALUES(site_weight),index_status=1,id=LAST_INSERT_ID(id)`,
 			d.URL, d.URLHash, d.Domain, d.Title, d.Content, d.ContentLen, d.HTTPStatus,
-			d.FetchedAt, d.ContentHash, d.SimHash, d.SiteWeight, d.DynamicWeight, d.TrustScore, d.SpamScore, d.IsHot)
+			d.FetchedAt, d.ContentHash, d.SimHash, d.SiteWeight, d.DynamicWeight, d.TrustScore, d.SpamScore, b2i(d.IsHot))
 		if err != nil {
 			return err
 		}
 		p.id, _ = res.LastInsertId()
+		// PG 下 ON CONFLICT 拿不到 LastInsertId，按唯一键回查
+		if p.id == 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM documents WHERE url_hash=? LIMIT 1`,
+				d.URLHash).Scan(&p.id); err != nil {
+				return err
+			}
+		}
 		d.ID = p.id
 	}
 

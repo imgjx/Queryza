@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -37,6 +38,9 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
+	// Engine 存储引擎：mysql | pgsql。
+	// db 节点用它声明自己承载哪种数据库；建表语句由主节点按该引擎生成后下发。
+	Engine          string `yaml:"engine"`
 	DSN             string `yaml:"dsn"`
 	MaxOpenConns    int    `yaml:"max_open_conns"`
 	MaxIdleConns    int    `yaml:"max_idle_conns"`
@@ -51,7 +55,7 @@ type RedisConfig struct {
 }
 
 type ClusterConfig struct {
-	Role       string `yaml:"role"` // standalone | master | node
+	Role       string `yaml:"role"` // standalone | master | node | db
 	NodeID     string `yaml:"node_id"`
 	NodeName   string `yaml:"node_name"`
 	MasterAddr string `yaml:"master_addr"`
@@ -85,19 +89,43 @@ type ClusterConfig struct {
 type CrawlerConfig struct {
 	Enabled        bool   `yaml:"enabled"`
 	Mode           string `yaml:"mode"` // full | targeted
-	UserAgent      string `yaml:"user_agent"`
 	TimeoutSec     int    `yaml:"timeout_sec"`
 	MaxDepth       int    `yaml:"max_depth"`
 	MaxPagesPerRun int    `yaml:"max_pages_per_run"`
 	Concurrency    int    `yaml:"concurrency"`
-	RespectRobots  bool   `yaml:"respect_robots"`
-	// PerDomainIntervalMS 同一域名两次请求的最小间隔（毫秒），0 表示不限制
+
+	// UAOverride 是否启用自定义 UA 池。默认关闭——抓取一律使用可识别、
+	// 可追溯的 QueryzaBot 标识；要改成浏览器 UA 必须显式打开，属于使用者的主动决策。
+	UAOverride bool     `yaml:"ua_override"`
+	UserAgents []string `yaml:"user_agents"`
+	// UserAgent 单值形式（兼容旧配置），仅在 ua_override 打开时参与轮询。
+	UserAgent string `yaml:"user_agent"`
+
+	// PerDomainIntervalMS 同一域名两次请求的最小间隔（毫秒），0 表示不限制。
+	// 站点 robots.txt 里的 Crawl-delay 更大时以站点声明为准（取两者最大值）。
 	PerDomainIntervalMS int               `yaml:"per_domain_interval_ms"`
 	DefaultHeaders      map[string]string `yaml:"default_headers"`
-	ProxyGroup          string            `yaml:"proxy_group"`
-	AllowDomains        []string          `yaml:"allow_domains"`
-	BlockDomains        []string          `yaml:"block_domains"`
-	SeedFile            string            `yaml:"seed_file"`
+
+	// ProxyEnabled 代理池总开关。默认关闭：即使配了 proxies/proxy_groups 也不会启用，
+	// 必须显式置 true。把「规避」从默认能力改成使用者主动决策。
+	ProxyEnabled bool `yaml:"proxy_enabled"`
+	// ProxyGroup 当前生效的代理组名（从代理池中选取一组）。
+	ProxyGroup string `yaml:"proxy_group"`
+	// Proxies 代理池：不分组时直接从这里轮询。支持 http:// 与 socks5://。
+	Proxies []string `yaml:"proxies"`
+	// ProxyGroups 代理组：一组一池，proxy_group 指定用哪一组；DB system_config.proxy_groups 可覆盖。
+	ProxyGroups map[string][]string `yaml:"proxy_groups"`
+
+	// SnippetOnly 只存摘要不存全文：入库只保留标题 + 正文前缀，不落全文档。
+	// 最省硬盘，也是规避「向公众传播作品」争议最直接的一招——检索仍基于词项统计，
+	// 但拿不到原文，只能定位到来源链接。默认关闭（存全文）。
+	SnippetOnly bool `yaml:"snippet_only"`
+	// SnippetOnlyLen 只存摘要模式保留的正文字数（默认 480）。
+	SnippetOnlyLen int `yaml:"snippet_only_len"`
+
+	AllowDomains []string `yaml:"allow_domains"`
+	BlockDomains []string `yaml:"block_domains"`
+	SeedFile     string   `yaml:"seed_file"`
 	// DiscoverMaxPagesPerDomain 链接自发现的新域名（非种子）每域名入队预算，
 	// 防止扩散到低质站点后失控；种子域名不受限。0 表示不限制。
 	DiscoverMaxPagesPerDomain int `yaml:"discover_max_pages_per_domain"`
@@ -124,6 +152,10 @@ type SearchConfig struct {
 	TrustWeightW   float64 `yaml:"trust_weight_w" json:"trust_weight_w"`
 	FreshnessW     float64 `yaml:"freshness_w" json:"freshness_w"`
 	SpamPenaltyW   float64 `yaml:"spam_penalty_w" json:"spam_penalty_w"`
+	// TitleWeight 查询词命中标题的加权：标题命中越多、越集中分越高。
+	TitleWeight float64 `yaml:"title_weight" json:"title_weight"`
+	// PositionWeight 查询词在正文中出现越靠前分越高的位置权重（0 关闭）。
+	PositionWeight float64 `yaml:"position_weight" json:"position_weight"`
 	Hybrid         bool    `yaml:"hybrid" json:"hybrid"`
 	RerankTopN     int     `yaml:"rerank_top_n" json:"rerank_top_n"`
 	SnippetLen     int     `yaml:"snippet_len" json:"snippet_len"`
@@ -178,8 +210,8 @@ type LimitsConfig struct {
 	// 主节点停止向它派新任务，并把它名下的域名分片均分迁到其他在线节点。
 	// 0 表示不限制。
 	MaxDocsPerNode int `yaml:"max_docs_per_node" json:"max_docs_per_node"`
-	MaxRedisDocs     int `yaml:"max_redis_docs" json:"max_redis_docs"`
-	MaxRedisHot      int `yaml:"max_redis_hot" json:"max_redis_hot"`
+	MaxRedisDocs   int `yaml:"max_redis_docs" json:"max_redis_docs"`
+	MaxRedisHot    int `yaml:"max_redis_hot" json:"max_redis_hot"`
 	// MaxHotCache 本节点「热门查询保活缓存」的最大条数（Redis）。
 	// 热门查询的结果被动写入，命中续保活，超限淘汰最久没人查的；0 表示关闭。
 	MaxHotCache   int `yaml:"max_hot_cache" json:"max_hot_cache"`
@@ -197,8 +229,8 @@ type NodeOverride struct {
 	CrawlerEnabled *bool             `yaml:"crawler_enabled" json:"crawler_enabled,omitempty"`
 	ProxyGroup     *string           `yaml:"proxy_group" json:"proxy_group,omitempty"`
 	Headers        map[string]string `yaml:"headers" json:"headers,omitempty"`
-	MaxDBDocs    *int `yaml:"max_db_docs" json:"max_db_docs,omitempty"`
-	MaxRedisDocs *int `yaml:"max_redis_docs" json:"max_redis_docs,omitempty"`
+	MaxDBDocs      *int              `yaml:"max_db_docs" json:"max_db_docs,omitempty"`
+	MaxRedisDocs   *int              `yaml:"max_redis_docs" json:"max_redis_docs,omitempty"`
 	// MaxDocsPerNode 本节点文档总数上限；达到即判满并把任务卸走。0 表示继承全局
 	MaxDocsPerNode *int `yaml:"max_docs_per_node" json:"max_docs_per_node,omitempty"`
 	// MaxHotCache 本节点热门查询缓存条数；0 表示继承全局
@@ -231,11 +263,14 @@ func defaults() *Config {
 		},
 		Crawler: CrawlerConfig{
 			Enabled: true, Mode: "targeted", TimeoutSec: 15, MaxDepth: 2, MaxPagesPerRun: 200,
-			Concurrency: 8, RespectRobots: true, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			Concurrency: 8, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			// 合规默认：不伪装 UA、不走代理、存全文；前两项必须使用者显式开启。
+			UAOverride: false, ProxyEnabled: false, SnippetOnly: false, SnippetOnlyLen: 480,
 			AutoStart: true, DiscoverMaxPagesPerDomain: 50,
 			Sitemap: true, SitemapMaxURLs: 3000, SitemapMaxFiles: 20, SitemapMaxDomains: 200,
+			// 默认头里不再放浏览器 UA：UA 由抓取器统一注入可识别标识，
+			// 避免「开箱即伪装」——UA 覆盖只有在 ua_override 显式打开时才生效。
 			DefaultHeaders: map[string]string{
-				"User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36",
 				"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 				"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 			},
@@ -243,6 +278,7 @@ func defaults() *Config {
 		Search: SearchConfig{
 			TopK: 20, BM25K1: 1.2, BM25B: 0.75, RRFK: 60, VectorWeight: 0.5, KeywordWeight: 1.0,
 			SiteWeightW: 1.0, DynamicWeightW: 0.5, TrustWeightW: 1.0, FreshnessW: 0.3, SpamPenaltyW: 2.0,
+			TitleWeight: 0.8, PositionWeight: 0.6,
 			Hybrid: true, RerankTopN: 100, SnippetLen: 160,
 		},
 		Embedding: EmbeddingConfig{
@@ -460,6 +496,7 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"per_domain_interval_ms": c.Crawler.PerDomainIntervalMS,
 		"max_pages_per_run":      c.Crawler.MaxPagesPerRun,
 		"proxy_group":            c.Crawler.ProxyGroup,
+		"proxy_count":            len(c.Crawler.Proxies),
 		"headers":                c.Crawler.DefaultHeaders,
 		"max_db_docs":            c.Limits.MaxDBDocsPerNode,
 		"max_docs_per_node":      c.Limits.MaxDocsPerNode,
@@ -474,29 +511,45 @@ func (c *Config) SelfConfig() map[string]interface{} {
 
 // RuntimeConfig 可在管理后台热更新的配置子集。
 type RuntimeConfig struct {
-	Search         *SearchConfig     `json:"search,omitempty"`
-	Limits         *LimitsConfig     `json:"limits,omitempty"`
-	Embedding      *EmbeddingConfig  `json:"embedding,omitempty"`
-	CrawlerMode    *string           `json:"crawler_mode,omitempty"`
-	ProxyGroup     *string           `json:"proxy_group,omitempty"`
-	CrawlerEnabled *bool             `json:"crawler_enabled,omitempty"`
-	CrawlerSitemap *bool             `json:"crawler_sitemap,omitempty"`
-	DefaultHeaders map[string]string `json:"default_headers,omitempty"`
+	Search         *SearchConfig       `json:"search,omitempty"`
+	Limits         *LimitsConfig       `json:"limits,omitempty"`
+	Embedding      *EmbeddingConfig    `json:"embedding,omitempty"`
+	CrawlerMode    *string             `json:"crawler_mode,omitempty"`
+	ProxyGroup     *string             `json:"proxy_group,omitempty"`
+	Proxies        []string            `json:"proxies,omitempty"`
+	ProxyGroups    map[string][]string `json:"proxy_groups,omitempty"`
+	Concurrency    *int                `json:"concurrency,omitempty"`
+	CrawlerEnabled *bool               `json:"crawler_enabled,omitempty"`
+	CrawlerSitemap *bool               `json:"crawler_sitemap,omitempty"`
+	DefaultHeaders map[string]string   `json:"default_headers,omitempty"`
+	// 以下三项是合规开关，默认全为关闭；要打开必须显式提交 true
+	ProxyEnabled   *bool    `json:"proxy_enabled,omitempty"`
+	UAOverride     *bool    `json:"ua_override,omitempty"`
+	UserAgents     []string `json:"user_agents,omitempty"`
+	SnippetOnly    *bool    `json:"snippet_only,omitempty"`
+	SnippetOnlyLen *int     `json:"snippet_only_len,omitempty"`
 }
 
 func (c *Config) ApplyRuntimeJSON(s string) error {
 	if s == "" {
 		return nil
 	}
+	var probe struct {
+		Search map[string]json.RawMessage `json:"search"`
+		Limits map[string]json.RawMessage `json:"limits"`
+	}
+	_ = json.Unmarshal([]byte(s), &probe)
 	var rc RuntimeConfig
 	if err := json.Unmarshal([]byte(s), &rc); err != nil {
 		return err
 	}
 	if rc.Search != nil {
-		c.Search = *rc.Search
+		// 字段级合并：后台可能只提交一两个权重，整体覆盖会把 BM25 等其余参数清零，
+		// 导致搜索质量莫名劣化。这里只覆盖请求里真正出现的键。
+		mergeJSONFields(&c.Search, rc.Search, probe.Search)
 	}
 	if rc.Limits != nil {
-		c.Limits = *rc.Limits
+		mergeJSONFields(&c.Limits, rc.Limits, probe.Limits)
 	}
 	if rc.Embedding != nil {
 		c.SetGlobalEmbedding(*rc.Embedding)
@@ -507,6 +560,15 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if rc.ProxyGroup != nil {
 		c.Crawler.ProxyGroup = *rc.ProxyGroup
 	}
+	if rc.Proxies != nil {
+		c.Crawler.Proxies = rc.Proxies
+	}
+	if rc.ProxyGroups != nil {
+		c.Crawler.ProxyGroups = rc.ProxyGroups
+	}
+	if rc.Concurrency != nil && *rc.Concurrency > 0 {
+		c.Crawler.Concurrency = *rc.Concurrency
+	}
 	if rc.CrawlerEnabled != nil {
 		c.Crawler.Enabled = *rc.CrawlerEnabled
 	}
@@ -516,7 +578,53 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if len(rc.DefaultHeaders) > 0 {
 		c.Crawler.DefaultHeaders = rc.DefaultHeaders
 	}
+	if rc.ProxyEnabled != nil {
+		c.Crawler.ProxyEnabled = *rc.ProxyEnabled
+	}
+	if rc.UAOverride != nil {
+		c.Crawler.UAOverride = *rc.UAOverride
+	}
+	if rc.UserAgents != nil {
+		c.Crawler.UserAgents = rc.UserAgents
+	}
+	if rc.SnippetOnly != nil {
+		c.Crawler.SnippetOnly = *rc.SnippetOnly
+	}
+	if rc.SnippetOnlyLen != nil && *rc.SnippetOnlyLen > 0 {
+		c.Crawler.SnippetOnlyLen = *rc.SnippetOnlyLen
+	}
 	return nil
+}
+
+// mergeJSONFields 把 src 中「请求里确实出现过的字段」写回 dst，未出现的保留原值。
+// changed 为空（调用方直接构造结构体再序列化，没有原始 JSON 键信息）时退化为整体覆盖。
+func mergeJSONFields(dst, src interface{}, changed map[string]json.RawMessage) {
+	dv := reflect.ValueOf(dst)
+	sv := reflect.ValueOf(src)
+	if dv.Kind() != reflect.Ptr || sv.Kind() != reflect.Ptr || dv.IsNil() || sv.IsNil() {
+		return
+	}
+	dv, sv = dv.Elem(), sv.Elem()
+	if dv.Type() != sv.Type() {
+		return
+	}
+	if len(changed) == 0 {
+		dv.Set(sv)
+		return
+	}
+	t := dv.Type()
+	for i := 0; i < t.NumField(); i++ {
+		name := strings.Split(t.Field(i).Tag.Get("json"), ",")[0]
+		if name == "" || name == "-" {
+			continue
+		}
+		if _, ok := changed[name]; !ok {
+			continue
+		}
+		if dv.Field(i).CanSet() {
+			dv.Field(i).Set(sv.Field(i))
+		}
+	}
 }
 
 func (c *Config) RuntimeJSON() string {
@@ -524,6 +632,8 @@ func (c *Config) RuntimeJSON() string {
 	rc := RuntimeConfig{
 		Search: &c.Search, Limits: &c.Limits, Embedding: &base,
 		CrawlerMode: &c.Crawler.Mode, ProxyGroup: &c.Crawler.ProxyGroup,
+		Proxies: c.Crawler.Proxies, ProxyGroups: c.Crawler.ProxyGroups,
+		Concurrency:    &c.Crawler.Concurrency,
 		CrawlerEnabled: &c.Crawler.Enabled, CrawlerSitemap: &c.Crawler.Sitemap,
 		DefaultHeaders: c.Crawler.DefaultHeaders,
 	}

@@ -15,7 +15,8 @@ func benchSearcher(b *testing.B) *Searcher {
 	if dsn == "" {
 		b.Skip("QZ_BENCH_DSN 未设置")
 	}
-	db, err := store.OpenDB(dsn, 32, 8, 300)
+	engine := os.Getenv("QZ_BENCH_ENGINE")
+	db, err := store.OpenDB(engine, dsn, 32, 8, 300)
 	if err != nil {
 		b.Skip(err)
 	}

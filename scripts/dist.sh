@@ -2,7 +2,7 @@
 # 构建 Linux 发布包：dist/queryza-<version>-linux-<arch>.tar.gz
 set -euo pipefail
 
-VERSION="${1:-0.1.4}"
+VERSION="${1:-0.2.0}"
 ARCH="${2:-amd64}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -22,6 +22,9 @@ cp configs/config.yaml  "$OUT/configs/config.yaml"
 cp seeds/seeds.json     "$OUT/seeds/seeds.json"
 cp README.md            "$OUT/README.md"
 cp README.zh-CN.md     "$OUT/README.zh-CN.md"
+cp DISCLAIMER.md       "$OUT/DISCLAIMER.md"
+cp TERMS.md            "$OUT/TERMS.md"
+[ -f configs/config.pgsql.yaml ] && cp configs/config.pgsql.yaml "$OUT/configs/config.pgsql.yaml"
 mkdir -p "$OUT/docs"
 cp docs/vector-models.md docs/vector-models.zh-CN.md "$OUT/docs/"
 [ -f LICENSE ] && cp LICENSE "$OUT/LICENSE"

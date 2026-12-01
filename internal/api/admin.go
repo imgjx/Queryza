@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,6 +32,8 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aNodeWeight(w, r)
 	case "nodes/config":
 		s.aNodeConfig(w, r)
+	case "databases":
+		s.aDatabases(w, r)
 	case "rules":
 		s.aRules(w, r)
 	case "seeds":
@@ -59,6 +62,8 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aKeysDelete(w, r)
 	case "config":
 		s.aConfig(w, r)
+	case "proxies":
+		s.aProxies(w, r)
 	case "assignments":
 		s.aAssignments(w, r)
 	case "assign/rebalance":
@@ -197,13 +202,21 @@ func (s *Server) aNodeCreate(w http.ResponseWriter, r *http.Request) {
 		NodeID string  `json:"node_id"`
 		Name   string  `json:"name"`
 		Addr   string  `json:"addr"`
+		Role   string  `json:"role"`
 		Weight float64 `json:"weight"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	nodeID, token, err := s.master.CreateNode(body.NodeID, body.Name, body.Addr, body.Weight)
+	// role 支持 node（抓取+检索）与 db（承载数据库，建表在本节点执行）
+	switch body.Role {
+	case "", "node", "db":
+	default:
+		writeErr(w, 400, "role 只支持 node 或 db")
+		return
+	}
+	nodeID, token, err := s.master.CreateNode(body.NodeID, body.Name, body.Addr, body.Role, body.Weight)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -212,8 +225,12 @@ func (s *Server) aNodeCreate(w http.ResponseWriter, r *http.Request) {
 	if b := s.joinBases(); len(b) > 0 {
 		base = b[0]
 	}
-	cmd := fmt.Sprintf("./queryza -config configs/config.yaml -role node -node-id %s -master %s -token %s",
-		nodeID, base, token)
+	role := body.Role
+	if role == "" {
+		role = "node"
+	}
+	cmd := fmt.Sprintf("./queryza -config configs/config.yaml -role %s -node-id %s -master %s -token %s",
+		role, nodeID, base, token)
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "node_id": nodeID, "token": token, "command": cmd,
 		"expires_in": 86400,
@@ -590,13 +607,109 @@ func (s *Server) aKeysDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{"ok": true})
 }
 
+func (s *Server) aProxies(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		groups := s.cfg.Crawler.ProxyGroups
+		if raw := s.db.GetConfig("proxy_groups", ""); raw != "" {
+			var g map[string][]string
+			if json.Unmarshal([]byte(raw), &g) == nil && len(g) > 0 {
+				groups = g
+			}
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"groups":       groups,
+			"proxies":      s.cfg.Crawler.Proxies,
+			"active_group": s.cfg.Crawler.ProxyGroup,
+			"enabled":      s.cfg.Crawler.ProxyEnabled,
+			"effective":    s.effectiveProxies(),
+			"note":         "代理池默认关闭；需显式设置 proxy_enabled=true 才会真正启用",
+		})
+		return
+	}
+	var body struct {
+		Groups      map[string][]string `json:"groups"`
+		Proxies     []string            `json:"proxies"`
+		ActiveGroup *string             `json:"active_group"`
+		Enabled     *bool               `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if body.Enabled != nil {
+		s.cfg.Crawler.ProxyEnabled = *body.Enabled
+	}
+	if body.Groups != nil {
+		if b, err := json.Marshal(body.Groups); err == nil {
+			s.db.SetConfig("proxy_groups", string(b))
+		}
+		s.cfg.Crawler.ProxyGroups = body.Groups
+	}
+	if body.Proxies != nil {
+		s.cfg.Crawler.Proxies = body.Proxies
+	}
+	if body.ActiveGroup != nil {
+		s.cfg.Crawler.ProxyGroup = *body.ActiveGroup
+	}
+	list := s.effectiveProxies()
+	if s.crawler != nil {
+		s.crawler.SetProxies(list)
+	}
+	resp := map[string]interface{}{
+		"ok": true, "count": len(list), "active_group": s.cfg.Crawler.ProxyGroup,
+		"enabled": s.cfg.Crawler.ProxyEnabled,
+	}
+	if !s.cfg.Crawler.ProxyEnabled {
+		resp["note"] = "代理池未启用（proxy_enabled=false），代理列表已保存但不会用于抓取"
+	}
+	writeJSON(w, 200, resp)
+}
+
+// effectiveProxies 计算当前生效的代理列表：代理组 > 直连池。
+// DB 里的 system_config.proxy_groups 优先于配置文件。
+func (s *Server) effectiveProxies() []string {
+	// 代理池总开关：默认关闭。配了列表也不生效，必须显式 proxy_enabled=true，
+	// 让「用代理隐藏来源」从默认能力变成使用者的主动决策。
+	if !s.cfg.Crawler.ProxyEnabled {
+		return nil
+	}
+	if g := s.cfg.Crawler.ProxyGroup; g != "" {
+		if raw := s.db.GetConfig("proxy_groups", ""); raw != "" {
+			var groups map[string][]string
+			if json.Unmarshal([]byte(raw), &groups) == nil {
+				if list, ok := groups[g]; ok {
+					return list
+				}
+			}
+		}
+		if list, ok := s.cfg.Crawler.ProxyGroups[g]; ok {
+			return list
+		}
+	}
+	return s.cfg.Crawler.Proxies
+}
+
+// clientUAPool 汇总自定义 UA（列表 + 兼容单值），仅在 ua_override 打开时被使用。
+func clientUAPool(c *config.Config) []string {
+	pool := append([]string{}, c.Crawler.UserAgents...)
+	if ua := strings.TrimSpace(c.Crawler.UserAgent); ua != "" {
+		pool = append(pool, ua)
+	}
+	return pool
+}
+
 func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		writeJSON(w, 200, s.configSnapshot())
 		return
 	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeErr(w, 400, "读取参数失败")
+		return
+	}
 	var rc config.RuntimeConfig
-	if err := json.NewDecoder(r.Body).Decode(&rc); err != nil {
+	if err := json.Unmarshal(raw, &rc); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
@@ -616,13 +729,38 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 			rc.Embedding.ModelsDir = "data/models"
 		}
 	}
-	b, _ := json.Marshal(rc)
-	if err := s.cfg.ApplyRuntimeJSON(string(b)); err != nil {
+	// 透传原始 JSON（仅补全 embedding 后回写）。若先反序列化再整体序列化，
+	// 未提交的字段会被写成 0，字段级合并就失效了——曾导致后台调一个权重
+	// 就把 BM25 的 k1/b 一起清零，搜索质量莫名其妙劣化。
+	out := raw
+	if rc.Embedding != nil {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) == nil && m != nil {
+			if eb, err := json.Marshal(rc.Embedding); err == nil {
+				m["embedding"] = eb
+				if merged, err := json.Marshal(m); err == nil {
+					out = merged
+				}
+			}
+		}
+	}
+	if err := s.cfg.ApplyRuntimeJSON(string(out)); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	s.db.SetConfig("runtime_config", s.cfg.RuntimeJSON())
 	s.applyGlobalEmbedding()
+	// 并发/代理池改动热生效，无需重启
+	if s.crawler != nil {
+		s.crawler.SetConcurrency(s.cfg.Crawler.Concurrency)
+		s.crawler.SetProxies(s.effectiveProxies())
+		s.crawler.SetUA(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg))
+	}
+	// 搜索权重同样热生效：检索器改持配置指针 + 版本化缓存键，
+	// 权重一改旧缓存立即失效，不用等重启或缓存过期。
+	if s.searcher != nil {
+		s.searcher.SetConfig(s.cfg.Search)
+	}
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "note": "已保存；搜索权重等部分配置在重启后完全生效"})
 }
 
@@ -686,8 +824,14 @@ func (s *Server) configSnapshot() map[string]interface{} {
 		"crawler": map[string]interface{}{
 			"mode": s.cfg.Crawler.Mode, "enabled": s.cfg.Crawler.Enabled,
 			"proxy_group": s.cfg.Crawler.ProxyGroup, "default_headers": s.cfg.Crawler.DefaultHeaders,
-			"seed_file": s.cfg.Crawler.SeedFile, "respect_robots": s.cfg.Crawler.RespectRobots,
-			"max_depth": s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
+			"seed_file": s.cfg.Crawler.SeedFile,
+			// robots.txt 强制遵循，不再作为可配置项暴露
+			"respect_robots":   true,
+			"ua_override":      s.cfg.Crawler.UAOverride,
+			"proxy_enabled":    s.cfg.Crawler.ProxyEnabled,
+			"snippet_only":     s.cfg.Crawler.SnippetOnly,
+			"snippet_only_len": s.cfg.Crawler.SnippetOnlyLen,
+			"max_depth":        s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
 			"sitemap": s.cfg.Crawler.Sitemap,

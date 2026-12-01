@@ -384,7 +384,32 @@ func (m *Master) pickNode(nodes []store.Node, load map[string]int, seed int) str
 }
 
 // availableNodes 过滤掉已达文档上限的节点；若全部已满则原样返回（避免无处可分）。
+// DatabaseOwner 主库归属节点（10 秒缓存）。空表示没配归属，不做限制。
+func (m *Master) DatabaseOwner() string {
+	m.dbMu.Lock()
+	defer m.dbMu.Unlock()
+	if time.Since(m.dbOwnerAt) < 10*time.Second {
+		return m.dbOwner
+	}
+	m.dbOwner = m.db.PrimaryOwner(context.Background())
+	m.dbOwnerAt = time.Now()
+	return m.dbOwner
+}
+
 func (m *Master) availableNodes(nodes []store.Node) []store.Node {
+	// 库归属决定算法落点：数据在哪个节点的库上，建表/索引/检索就在哪跑。
+	// 配了主库归属时，只把该节点作为候选，其余节点不再接新分片。
+	if owner := m.DatabaseOwner(); owner != "" {
+		only := make([]store.Node, 0, 1)
+		for _, n := range nodes {
+			if n.NodeID == owner {
+				only = append(only, n)
+			}
+		}
+		if len(only) > 0 {
+			return only
+		}
+	}
 	maxDocs := m.cfg.Limits.MaxDocsPerNode
 	if maxDocs <= 0 {
 		return nodes

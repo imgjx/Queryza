@@ -1,7 +1,7 @@
 server:
   addr: ":8080"
-  admin_path: ""          # 留空则启动时随机生成
-  admin_path_random: true
+  admin_path: "/qz-admin"
+  admin_path_random: false
   read_timeout_sec: 15
   write_timeout_sec: 60
 
@@ -40,16 +40,16 @@ cluster:
 crawler:
   enabled: true
   mode: full              # targeted：仅种子站点；full：全网爬取并启用域名自发现
-  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
   timeout_sec: 10
   max_depth: 2
   # 每轮抓取上限：常驻模式下达到后冷却 30s 自动开新一轮（不再是总上限）
-  max_pages_per_run: 2000
+  max_pages_per_run: 5000
   # 自发现的新域名（非种子）每域名入队预算，防止扩散失控；种子域名不受限
   discover_max_pages_per_domain: 50
-  concurrency: 24
-  respect_robots: true
-  per_domain_interval_ms: 400   # 同域请求最小间隔，防 429
+  concurrency: 48
+  # robots.txt 强制遵循：没有关闭开关。抓不到的（404/超时）视为放行，
+  # 一旦站点给出明确规则就严格照办，站点点名 QueryzaBot 的段落同样生效。
+  per_domain_interval_ms: 200   # 同域请求最小间隔，防 429；站点声明更大的 Crawl-delay 时以站点为准
   seed_file: seeds/seeds.json
   # 常驻抓取：启动即抓，队列耗尽自动补种 / 重扫 sitemap 开下一轮，无需手动启动
   auto_start: true
@@ -58,7 +58,32 @@ crawler:
   sitemap_max_urls: 3000      # 每个域名最多入队多少条
   sitemap_max_files: 20       # 每个域名最多读取多少个子 sitemap
   sitemap_max_domains: 200    # 单次最多扫多少个域名
-  proxy_group: ""
+
+  # ── 合规相关（三项默认全部关闭，要开必须显式改成 true）────────────────
+  # UA 覆盖：默认关闭，抓取一律用可识别、可追溯的 QueryzaBot 标识。
+  # 打开后才会轮询下面的 user_agents（伪装成普通浏览器属于使用者的主动决策与责任）。
+  ua_override: false
+  user_agents: []
+  #   - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ..."
+  # 代理池：默认关闭。即使配了 proxies / proxy_groups 也不会启用。
+  proxy_enabled: false
+  # 只存摘要不存全文：入库只保留标题 + 正文前缀（默认 480 字），不落全文档。
+  # 省硬盘，同时避免复制传播整篇作品；检索仍按词项统计正常进行，原文请回源访问。
+  snippet_only: false
+  snippet_only_len: 480
+
+  # 代理组：一组一池，proxy_group 指定用哪组；后台保存的 system_config.proxy_groups 会覆盖这里
+  # （仅在 proxy_enabled: true 时生效）
+  proxy_group: ""            # 当前生效的代理组名；留空则用下面的 proxies 直连池
+  # 代理池：不分组时直接从这里轮询（支持 http:// 与 socks5://）
+  proxies: []
+  #   - "http://user:pass@1.2.3.4:8080"
+  #   - "socks5://5.6.7.8:1080"
+  proxy_groups: {}
+  #   default:
+  #     - "http://1.1.1.1:8080"
+  #   cn:
+  #     - "http://3.3.3.3:3128"
   default_headers:
     User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -100,12 +125,14 @@ search:
   trust_weight_w: 1.0
   freshness_w: 0.3
   spam_penalty_w: 2.0
-  hybrid: true
+  title_weight: 0.8         # 查询词命中标题的加权（标题越相关分越高）
+  position_weight: 0.6      # 查询词在正文越靠前分越高的位置权重（0 关闭）
+  hybrid: false
   rerank_top_n: 100
   snippet_len: 160
 
 embedding:
-  enabled: true
+  enabled: false
   # provider: openai（OpenAI 兼容接口，多节点可共用）| local（本节点本地推理）
   # 共用配置只适合 openai；要把某个节点切成本地部署，写到该节点的 nodes.<id>.embedding 里
   provider: local

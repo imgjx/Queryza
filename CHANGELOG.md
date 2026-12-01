@@ -2,6 +2,64 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-01
+
+本轮五块：**双数据库引擎（MySQL / PostgreSQL）与 `db` 节点**、**Transformer 前向改为 C 链接**、**合规默认值收紧（robots 强制 / 代理与 UA 默认关闭 / snippet_only）**、**检索质量修复（位置权重、配置热更新）**、**免责声明与使用条款独立成文件**。
+
+### 双引擎与 db 节点
+
+- 新增 `database.engine: mysql | pgsql`。表结构只在 `internal/store/schema.go` 定义一次（逻辑列、主键、索引），再按引擎渲染 DDL，不再维护两份建表脚本。
+- 新增 `internal/store/dialect.go`：驱动级 SQL 重写层，MySQL 完全透传，PostgreSQL 自动改写
+  `?`→`$n`、`INSERT IGNORE`→`ON CONFLICT DO NOTHING`、`ON DUPLICATE KEY UPDATE`→`ON CONFLICT (cols) DO UPDATE SET ... EXCLUDED.x`、
+  `LAST_INSERT_ID(id)`（连逗号一起剔除）、`DATE_SUB/DATE_ADD/UNIX_TIMESTAMP`、`LIMIT o,c`→`LIMIT ? OFFSET ?`。
+  业务 SQL 不用写两套。
+- 新增节点角色 **`db`**：专门承载数据库，可以跑 MySQL 也可以跑 PostgreSQL。
+  **表由主节点生成、在 db 节点自己执行**——主节点按引擎渲染 DDL，通过 `POST /internal/ddl` 下发，节点连自己的库建表，主节点不代跑。
+  取不到主节点时回退本地 schema，节点不会起不来。
+- 新增 `db_registry` 表与 `/api/v1/admin/databases`：把某个库归属给某个节点。
+  **归属节点就是跑算法的节点**（`availableNodes` 先按 `DatabaseOwner` 收窄候选），`algo: false` 表示只存不分算。
+- `index` 层适配 PG 无自增返回：插入后 `LastInsertId` 为 0 时按 `url_hash` 回查；`is_hot` 由 bool 改 int 绑定（PG int2 不收 bool）。
+
+### Transformer 前向改为 C 链接
+
+- `internal/embedding/tfm_cgo.go` 通过 cgo 调 `algo/qztfm.cpp`，线性层、LayerNorm、Attention、FFN 全部在 C++ 侧，
+  Go 只做 goroutine 级并行编排。算子随 `libqzalgo.a` 静态链接进二进制，运行时无 C++ 动态库依赖，也没有 Python / ONNX Runtime。
+- 权重仍是 fp32 反量化后喂给 C，量化（int8 / int4）行为不变；精度测试保持 awa 余弦 ≥0.9999、BGE / M3E 逐位一致。
+- 构建机必须有 g++（C++17）；交叉编译须带 `CGO_ENABLED=1`。README 依赖段与「向量模型」段口径同步更新。
+
+### 合规默认值收紧
+
+把「规避」从开箱能力改成使用者的主动决策：
+
+- **robots.txt 强制遵循**，删掉 `respect_robots` 开关。抓不到（404 / 超时）视为放行；站点点名 `QueryzaBot` 的段落与 `*` 同权生效。
+- **Crawl-delay 取大**：`effectiveGap = max(per_domain_interval_ms, 站点声明)`，全局 400ms 不再盖掉站点写明的 5s。
+- **代理池默认关闭**（新增 `crawler.proxy_enabled`，默认 false）：配了 `proxies` / `proxy_groups` 也不生效，必须显式开启。
+- **UA 覆盖默认关闭**（新增 `crawler.ua_override`，默认 false）：默认固定 `QueryzaBot/0.2 (+仓库地址)`；`DefaultHeaders` 里的浏览器 UA 已移除。
+- **新增 `crawler.snippet_only`（默认 false）与 `snippet_only_len`（默认 480）**：开启后只入库标题 + 正文前缀，
+  检索照常用词项统计，但库里没有全文。省硬盘，也直接降低「向公众传播作品」的争议。
+- 新增 `DISCLAIMER.md`（免责声明）与 `TERMS.md`（使用条款，含禁止侵权转载、禁止绕过站点访问控制、**自动终止条款**），
+  均为独立文件，README 顶部加必读引用与「合规与使用边界」表。
+
+### 检索质量
+
+- **位置权重修复**：原来 `posB = 1 - first/len(content)` 在长文上恒约 0.99，且加性写法被常数淹没，位置权重形同虚设。
+  改为分段衰减 `posScore`（≤200 字 1.0，逐段降到 >5000 字 0.2）并**乘性放大相关性分**。A/B 排序重合度从 20/20 降到 4/20，导航文案污染从 2.33% 降到 0.47%。
+- **配置热更新修复**：`Searcher.cfg` 由值拷贝改为 `atomic.Pointer[SearchConfig]`，并加 `cfgVer` 参与缓存键，
+  改权重后后台立即生效且旧缓存不再命中。
+- **运行时配置不再被清零**：`aConfig` 改为透传原始 JSON，配合 `mergeJSONFields` 按字段级合并，
+  修掉「只提交部分字段导致 bm25_k1 / b / snippet_len 被写成 0」。
+- 抓取侧：列表页识别与短页过滤加强；摘要统一从正文首句起，不再因为关键词首现在 160 字后而跳进「相关推荐」。
+
+### 其它
+
+- `Makefile` / `scripts/dist.sh` 版本号升到 `0.2.0`。
+- 新增 `configs/config.pgsql.yaml` 示例配置。
+- 新增测试：`internal/crawler/zz_compliance_test.go`（robots / Crawl-delay / UA / snippet_only）、
+  `internal/store/zz_dialect_test.go`（方言重写 + DDL 悬空逗号）、`internal/store/pg_integration_test.go`（`-tags pgintegration` 真连 PG 跑 upsert / 倒排 / 队列租约）、
+  `internal/config/zz_verify_test.go`、`internal/search/zz_verify_test.go`。
+- 实测：PostgreSQL 实例抓取入库 330 篇 / 201,676 条倒排 / 74,014 个词项；db 节点按 42 条 DDL 建出 16 张表。
+- 已知限制：PG 的 `information_schema` 增量迁移与列补齐仍只对 MySQL 生效；默认可识别 UA 会被部分站点 403（这是不伪装的固有代价）。
+
 ## [0.1.4] - 2026-12-01
 
 本轮三项：**发现域名池（不再每次从种子重跑）**、**列表按节点分组（无「全部」）**、**单节点文档上限与整节点卸载**。

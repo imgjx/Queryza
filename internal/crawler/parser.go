@@ -22,6 +22,10 @@ type Page struct {
 	Kind string
 	// Rule 命中的清洗规则 ID，便于排查
 	Rule string
+	// NoIndex 页面通过 meta robots 声明 noindex，不应收录
+	NoIndex bool
+	// NoFollow 页面通过 meta robots 声明 nofollow，链接不应被跟随
+	NoFollow bool
 }
 
 // 结构性丢弃：这些标签永远不是正文
@@ -70,11 +74,44 @@ func Parse(rawURL string, body []byte) *Page {
 	}
 	p.LinkDensity = nodeLinkDensity(doc, nil)
 	p.Kind = classify(doc, p)
+	p.NoIndex, p.NoFollow = metaRobots(doc)
 
 	if p.Title == "" {
 		p.Title = firstLine(p.Text, 60)
 	}
 	return p
+}
+
+// metaRobots 读取 <meta name="robots|googlebot" content="..."> 的收录/跟链指令。
+// none 等价于 noindex,nofollow。
+func metaRobots(doc *html.Node) (noIndex, noFollow bool) {
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && strings.EqualFold(n.Data, "meta") {
+			var name, content string
+			for _, a := range n.Attr {
+				switch strings.ToLower(a.Key) {
+				case "name":
+					name = strings.ToLower(strings.TrimSpace(a.Val))
+				case "content":
+					content = strings.ToLower(a.Val)
+				}
+			}
+			if name == "robots" || name == "googlebot" || name == "bingbot" {
+				if strings.Contains(content, "noindex") || strings.Contains(content, "none") {
+					noIndex = true
+				}
+				if strings.Contains(content, "nofollow") || strings.Contains(content, "none") {
+					noFollow = true
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return
 }
 
 // lowerHTML 返回用于特征匹配的小写 HTML（超大页面只取首尾，够用且省内存）。

@@ -1,0 +1,174 @@
+server:
+  addr: ":8081"
+  admin_path: "/qz-admin"
+  admin_path_random: false
+  read_timeout_sec: 15
+  write_timeout_sec: 60
+
+database:
+  # 存储引擎：mysql | pgsql。db 节点用它声明承载哪种数据库，
+  # 建表语句由主节点按该引擎生成后下发，由节点自己执行。
+  engine: pgsql
+  dsn: "postgres://queryza:queryza@127.0.0.1:5432/queryza?sslmode=disable"
+  max_open_conns: 64
+  max_idle_conns: 16
+  conn_max_lifetime_sec: 300
+
+redis:
+  addr: "127.0.0.1:6379"
+  password: ""
+  db: 0
+  pool_size: 64
+
+cluster:
+  role: standalone        # standalone | master | node | db
+  node_id: node-local
+  node_name: 本地节点
+  # 主节点地址表：按顺序尝试，前一个连不上自动切下一个
+  # 例：https://cdn-a.example.com   https://cdn-b.example.com   http://10.0.0.1:8080
+  master_addr: ""
+  master_addrs: []
+  advertise_addr: ""
+  weight: 1               # 节点权重＝它能承载多少内容，权重越高分到的域名分片越多
+  heartbeat_sec: 10
+  fanout_mode: all
+  replica_factor: 1       # 每个域名在几个节点上各存一份；检索只走主副本
+  shard_docs_per_node: 20000  # 单节点期望承载的文档数，超过就把该域名拆成多个分片
+  auto_shard: true        # 是否按文档量自动调整分片
+  require_auth: true      # 节点内部接口强制 HMAC 签名
+  identity_file: data/node_identity.json
+  token: ""               # 加入令牌，仅首次加入时通过 -token 传入
+  secret: ""              # 留空则主节点自动生成并下发
+
+crawler:
+  enabled: true
+  mode: full              # targeted：仅种子站点；full：全网爬取并启用域名自发现
+  timeout_sec: 10
+  max_depth: 2
+  # 每轮抓取上限：常驻模式下达到后冷却 30s 自动开新一轮（不再是总上限）
+  max_pages_per_run: 300
+  # 自发现的新域名（非种子）每域名入队预算，防止扩散失控；种子域名不受限
+  discover_max_pages_per_domain: 50
+  concurrency: 8
+  # robots.txt 强制遵循：没有关闭开关。抓不到的（404/超时）视为放行，
+  # 一旦站点给出明确规则就严格照办，站点点名 QueryzaBot 的段落同样生效。
+  per_domain_interval_ms: 200   # 同域请求最小间隔，防 429；站点声明更大的 Crawl-delay 时以站点为准
+  seed_file: seeds/seeds.json
+  # 常驻抓取：启动即抓，队列耗尽自动补种 / 重扫 sitemap 开下一轮，无需手动启动
+  auto_start: false
+  # sitemap 自动发现：启动抓取后先读 robots.txt / sitemap.xml，把站点地图里的 URL 灌进队列
+  sitemap: true
+  sitemap_max_urls: 3000      # 每个域名最多入队多少条
+  sitemap_max_files: 20       # 每个域名最多读取多少个子 sitemap
+  sitemap_max_domains: 200    # 单次最多扫多少个域名
+
+  # ── 合规相关（三项默认全部关闭，要开必须显式改成 true）────────────────
+  # UA 覆盖：默认关闭，抓取一律用可识别、可追溯的 QueryzaBot 标识。
+  # 打开后才会轮询下面的 user_agents（伪装成普通浏览器属于使用者的主动决策与责任）。
+  ua_override: false
+  user_agents: []
+  #   - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ..."
+  # 代理池：默认关闭。即使配了 proxies / proxy_groups 也不会启用。
+  proxy_enabled: false
+  # 只存摘要不存全文：入库只保留标题 + 正文前缀（默认 480 字），不落全文档。
+  # 省硬盘，同时避免复制传播整篇作品；检索仍按词项统计正常进行，原文请回源访问。
+  snippet_only: false
+  snippet_only_len: 480
+
+  # 代理组：一组一池，proxy_group 指定用哪组；后台保存的 system_config.proxy_groups 会覆盖这里
+  # （仅在 proxy_enabled: true 时生效）
+  proxy_group: ""            # 当前生效的代理组名；留空则用下面的 proxies 直连池
+  # 代理池：不分组时直接从这里轮询（支持 http:// 与 socks5://）
+  proxies: []
+  #   - "http://user:pass@1.2.3.4:8080"
+  #   - "socks5://5.6.7.8:1080"
+  proxy_groups: {}
+  #   default:
+  #     - "http://1.1.1.1:8080"
+  #   cn:
+  #     - "http://3.3.3.3:3128"
+  default_headers:
+    User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    Accept-Language: "zh-CN,zh;q=0.9,en;q=0.8"
+  allow_domains:
+    - www.cnblogs.com
+    - www.runoob.com
+    - www.csdn.net
+    - juejin.cn
+    - www.oschina.net
+    - www.jianshu.com
+    - www.ruanyifeng.com
+    - www.liaoxuefeng.com
+    - segmentfault.com
+    - www.51cto.com
+    - sspai.com
+    - www.ithome.com
+    - 36kr.com
+    - www.infoq.cn
+    - www.v2ex.com
+    - www.douban.com
+    - www.zhihu.com
+    - www.hupu.com
+    - www.smzdm.com
+    - www.qbitai.com
+    - www.thepaper.cn
+    - www.guokr.com
+  block_domains: []
+
+search:
+  top_k: 20
+  bm25_k1: 1.2
+  bm25_b: 0.75
+  rrf_k: 60
+  keyword_weight: 1.0
+  vector_weight: 0.5
+  site_weight_w: 1.0
+  dynamic_weight_w: 0.5
+  trust_weight_w: 1.0
+  freshness_w: 0.3
+  spam_penalty_w: 2.0
+  title_weight: 0.8         # 查询词命中标题的加权（标题越相关分越高）
+  position_weight: 0.6      # 查询词在正文越靠前分越高的位置权重（0 关闭）
+  hybrid: false
+  rerank_top_n: 100
+  snippet_len: 160
+
+embedding:
+  enabled: false
+  # provider: openai（OpenAI 兼容接口，多节点可共用）| local（本节点本地推理）
+  # 共用配置只适合 openai；要把某个节点切成本地部署，写到该节点的 nodes.<id>.embedding 里
+  provider: local
+  # openai：接口地址 / 密钥 / 模型名 / 维度
+  base_url: "https://api.openai.com/v1"
+  api_key: ""
+  model: "awaembedding-v1-flash"
+  dim: 256
+  timeout_sec: 20
+  # local：内置模型目录五个，顺序固定（第一个为主推）
+  #   awaembedding-v1-flash（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）
+  models_dir: data/models
+  threads: 8              # 0 = GOMAXPROCS
+  endpoint: auto          # auto（先官方后镜像）| official | mirror
+  auto_download: true     # 模型缺失时自动下载
+  auto_backfill: true     # 模型就绪后自动补齐历史文档向量
+  batch_size: 8
+  query_prefix: ""        # 留空用模型自带查询指令（BGE 系列）
+  # 本地量化（仅节点独立配置生效）：int8 = 模型自带 int8 权重优先，没有则本机分块量化（内存约 1/4）
+  #   int4 = 本机 4bit 分组量化（内存约 1/5，精度略降）；off = fp32 不量化
+  quantize: int8
+
+limits:
+  max_db_docs_per_node: 1000000
+  # 单节点文档总数上限：达到即判「满」，主节点停止向它派新任务，
+  # 并把它名下的域名分片均分迁到其他在线节点。0 表示不限制。
+  max_docs_per_node: 10000
+  # HNSW 向量索引条数上限（另受 768MB 内存预算约束）
+  max_vectors: 100000
+  max_redis_docs: 20000
+  # 热门查询保活缓存条数（被动写入、LRU 淘汰；0 关闭），可按节点覆盖
+  max_hot_cache: 500
+  max_redis_hot: 200
+  crawl_queue_max: 500000
+  # 内存倒排索引的文档上限：2900 篇约占 150MB，超过则检索回落到 SQL
+  max_mem_docs: 200000

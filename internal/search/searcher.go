@@ -21,13 +21,26 @@ import (
 type Searcher struct {
 	db       *store.DB
 	cache    *store.Cache
-	cfg      config.SearchConfig
+	cfg      atomic.Pointer[config.SearchConfig]
 	embedder *index.Embedder
 	nodeID   string
 	mem      *index.MemIndex
 	vec      *index.VecIndex
 	// hotMax 热门查询保活缓存容量（条数），0 关闭；节点独立配置可覆盖并热生效
 	hotMax atomic.Int64
+	// cfgVer 配置版本：权重一变缓存键就变，旧结果立刻失效，无需等 60 秒过期
+	cfgVer atomic.Int64
+}
+
+// sc 取当前生效的搜索配置。
+// 早先这里存的是 SearchConfig 值拷贝，后台调权重只改了 Server 侧那份，
+// 检索器始终跑启动时的旧值——表现为「权重怎么调排序都不变」。
+func (s *Searcher) sc() *config.SearchConfig { return s.cfg.Load() }
+
+// SetConfig 热替换搜索配置（后台保存配置后调用），进行中的查询不受影响。
+func (s *Searcher) SetConfig(c config.SearchConfig) {
+	s.cfg.Store(&c)
+	s.cfgVer.Add(1)
 }
 
 // hotQueryMin 是「热门」的门槛：同一查询当天被搜到第 hotQueryMin 次时，
@@ -35,7 +48,8 @@ type Searcher struct {
 const hotQueryMin = 3
 
 func New(db *store.DB, cache *store.Cache, cfg config.SearchConfig, embedder *index.Embedder, nodeID string) *Searcher {
-	s := &Searcher{db: db, cache: cache, cfg: cfg, embedder: embedder, nodeID: nodeID}
+	s := &Searcher{db: db, cache: cache, embedder: embedder, nodeID: nodeID}
+	s.cfg.Store(&cfg)
 	s.hotMax.Store(500)
 	return s
 }
@@ -107,10 +121,10 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 		return &Result{Query: query, Hits: []store.SearchHit{}}, nil
 	}
 	if topK <= 0 {
-		topK = s.cfg.TopK
+		topK = s.sc().TopK
 	}
 
-	ck := "qz:q:" + hashHex(s.nodeID+"|"+query+"|"+fmt.Sprint(topK))
+	ck := "qz:q:" + hashHex(s.nodeID+"|"+query+"|"+fmt.Sprint(topK)+"|"+fmt.Sprint(s.cfgVer.Load()))
 	// 带域名过滤时结果依赖副本分配，不走共享缓存
 	if s.cache != nil && allow == nil {
 		// 先查热门查询保活缓存（被动写入、命中续保活），再查 60 秒短缓存
@@ -174,7 +188,7 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 					if df <= 0 {
 						df = 1
 					}
-					kw[did] += algo.BM25(tf, df, dl, avgdl, N, s.cfg.BM25K1, s.cfg.BM25B)
+					kw[did] += algo.BM25(tf, df, dl, avgdl, N, s.sc().BM25K1, s.sc().BM25B)
 				}
 			}
 			rows.Close()
@@ -183,7 +197,7 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 
 	vec := map[int64]float64{}
 	mode := "keyword"
-	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
+	if s.sc().Hybrid && s.embedder != nil && s.embedder.Enabled() {
 		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
 			vec = s.vectorScores(ctx, qv, vecCandidates, allow)
@@ -194,10 +208,10 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	vecN := NormalizeMap(vec)
 	cand := map[int64]float64{}
 	for id, v := range kwN {
-		cand[id] += v * s.cfg.KeywordWeight
+		cand[id] += v * s.sc().KeywordWeight
 	}
 	for id, v := range vecN {
-		cand[id] += v * s.cfg.VectorWeight
+		cand[id] += v * s.sc().VectorWeight
 	}
 	if len(cand) == 0 {
 		r := &Result{Query: query, Tokens: tokens, Mode: mode, Total: 0, TookMS: int(time.Since(start).Milliseconds()), Hits: []store.SearchHit{}, NodeID: s.nodeID}
@@ -205,8 +219,8 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 	}
 
 	limit := topK
-	if s.cfg.RerankTopN > limit {
-		limit = s.cfg.RerankTopN
+	if s.sc().RerankTopN > limit {
+		limit = s.sc().RerankTopN
 	}
 	if limit > 500 {
 		limit = 500
@@ -279,11 +293,15 @@ func (s *Searcher) loadHits(ctx context.Context, ids []int64, cand, kw, vec map[
 		}
 		age := time.Since(fetched).Hours() / 24
 		fresh := math.Exp(-age / 30)
-		score := cand[id] + s.cfg.SiteWeightW*site + s.cfg.DynamicWeightW*dyn +
-			s.cfg.TrustWeightW*trust - s.cfg.SpamPenaltyW*spam + s.cfg.FreshnessW*fresh
+		tb, pb := positionalBoost(title, content, tokens)
+		// 位置/标题权重乘性放大「相关性分」，而不是整体加一个常数：
+		// 加性写法下每条命中都吃到同样的 0.8+0.6，差距被抹平，实测排序完全不敏感。
+		rel := cand[id] * (1 + s.sc().TitleWeight*tb + s.sc().PositionWeight*pb)
+		score := rel + s.sc().SiteWeightW*site + s.sc().DynamicWeightW*dyn +
+			s.sc().TrustWeightW*trust - s.sc().SpamPenaltyW*spam + s.sc().FreshnessW*fresh
 
 		src := "keyword"
-		if _, ok := vec[id]; ok && s.cfg.Hybrid {
+		if _, ok := vec[id]; ok && s.sc().Hybrid {
 			if _, ok2 := kw[id]; ok2 {
 				src = "hybrid"
 			} else {
@@ -292,7 +310,7 @@ func (s *Searcher) loadHits(ctx context.Context, ids []int64, cand, kw, vec map[
 		}
 		hits = append(hits, store.SearchHit{
 			DocID: id, URL: url, Title: title, Domain: domain,
-			Snippet: snippet(content, tokens, s.cfg.SnippetLen),
+			Snippet: snippet(content, tokens, s.sc().SnippetLen),
 			Score:   round4(score), BM25: round4(kw[id]), Vector: round4(vec[id]),
 			SiteWeight: site, FetchedAt: fetched.Format("2006-01-02 15:04"), Source: src,
 		})
@@ -300,32 +318,77 @@ func (s *Searcher) loadHits(ctx context.Context, ids []int64, cand, kw, vec map[
 	return hits, nil
 }
 
+// snippet 生成 Bing 式摘要：取正文开头前缀（折叠空白），超长截断加省略号。
+// 不再围绕命中词截取窗口——用户要求「显示内容前缀」。
 func snippet(content string, tokens []string, n int) string {
 	if n <= 0 {
 		n = 160
 	}
-	rs := []rune(content)
-	if len(rs) <= n {
-		return content
+	_ = tokens
+	s := strings.Join(strings.Fields(content), " ")
+	if s == "" {
+		return ""
 	}
-	pos := -1
+	rs := []rune(s)
+	if len(rs) <= n {
+		return s
+	}
+	return string(rs[:n]) + "…"
+}
+
+// positionalBoost 计算两条与「关键词靠前」相关的加权：
+//   - titleB：查询词命中标题的比例（0~1），标题命中越多越高；
+//   - posB：查询词在正文中首次出现越靠前越高（分段衰减，前 200 字满分）。
+func positionalBoost(title, content string, tokens []string) (titleB, posB float64) {
+	if len(tokens) == 0 {
+		return 0, 0
+	}
+	lt := strings.ToLower(title)
+	lc := strings.ToLower(content)
+	hit := 0
 	for _, t := range tokens {
-		if idx := strings.Index(content, t); idx >= 0 {
-			pos = len([]rune(content[:idx]))
-			break
+		if t != "" && strings.Contains(lt, t) {
+			hit++
 		}
 	}
-	start := 0
-	if pos > n/3 {
-		start = pos - n/3
+	titleB = float64(hit) / float64(len(tokens))
+
+	first := -1
+	for _, t := range tokens {
+		if t == "" {
+			continue
+		}
+		if idx := strings.Index(lc, t); idx >= 0 {
+			if first < 0 || idx < first {
+				first = idx
+			}
+		}
 	}
-	if start+n > len(rs) {
-		start = len(rs) - n
+	posB = posScore(first)
+	return titleB, posB
+}
+
+// posScore 把「首次命中偏移」映射成位置分。
+// 早期用 1-first/总长 计算：长文里前 300 字和 5000 字都是 0.99，
+// 几乎恒定不变，等于没做位置加权。这里改成分段衰减——越靠前越高，
+// 且前 200 字给满分，符合「开头出现即最相关」的直觉。
+func posScore(first int) float64 {
+	switch {
+	case first < 0:
+		return 0
+	case first <= 200:
+		return 1.0
+	case first <= 600:
+		return 0.85
+	case first <= 1200:
+		return 0.7
+	case first <= 2500:
+		return 0.5
+	case first <= 5000:
+		return 0.35
+	default:
+		return 0.2
 	}
-	if start < 0 {
-		start = 0
-	}
-	return "…" + string(rs[start:start+n]) + "…"
 }
 
 func NormalizeMap(m map[int64]float64) map[int64]float64 {
@@ -345,7 +408,9 @@ func NormalizeMap(m map[int64]float64) map[int64]float64 {
 	span := mx - mn
 	for k, v := range m {
 		if span <= 1e-12 {
-			out[k] = 0
+			// 所有候选同分（含只有 1 个候选）：给满分而不是 0，
+			// 否则单命中页会因归一化失效被打到 0 分——这是旧算法不靠谱的主因。
+			out[k] = 1.0
 		} else {
 			out[k] = (v - mn) / span
 		}

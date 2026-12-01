@@ -1,10 +1,32 @@
 # Queryza
 
-分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++，存储 MySQL + Redis，管理后台 Vue 3。
+分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL** + Redis，管理后台 Vue 3。
 
-当前版本 **v0.1.4**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.2.0**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
+
+> ⚠️ **使用前必读**：[免责声明](DISCLAIMER.md) 与 [使用条款](TERMS.md) 是本项目许可的一部分。本项目**不提供任何抓取数据、不运营任何公开实例**，抓什么、抓多少、抓到的内容怎么用，责任全部在使用者。
 
 [English](README.md) | 简体中文
+
+---
+
+## 合规与使用边界
+
+这套默认值是**故意收紧**的：把「规避」从开箱能力改成使用者的主动决策。
+
+| 行为 | 默认 | 说明 |
+|---|---|---|
+| 遵循 robots.txt | **强制** | 没有关闭开关。抓不到（404/超时）视为放行；站点点名 `QueryzaBot` 的段落同样生效 |
+| 抓取间隔 | 取较大值 | `max(per_domain_interval_ms, 站点 Crawl-delay)`，全局 400ms 不会盖掉站点声明的 5s |
+| 代理池 | **关闭** | 配了 `proxies` / `proxy_groups` 也不生效，必须显式 `proxy_enabled: true` |
+| UA 覆盖 | **关闭** | 默认固定 `QueryzaBot/0.2 (+仓库地址)`；要伪装必须显式 `ua_override: true` 并给出 UA 池 |
+| 正文入库 | 存全文 | 可改 `snippet_only: true`，只存标题 + 正文前缀（默认 480 字） |
+
+`snippet_only` 是最省硬盘、也最直接降低「向公众传播作品」争议的一招：检索仍靠词项统计正常进行，但库里没有全文，读者只能看到摘要并回源站点。代价是部分长文检索精度下降。
+
+**禁止事项**（完整条款见 [TERMS.md](TERMS.md)）：不得用本软件侵权转载（镜像站、内容农场、绕过付费墙、抹除权利管理信息）、不得修改 robots 强制逻辑、不得用代理/UA 绕过站点的访问控制决策、不得批量收集个人信息。违反即**自动终止**许可，须立即停止使用并删除全部副本。
+
+**移除渠道**：若你是权利人，请联系**部署该实例的运营者**——本项目作者无法访问、也无权删除他人实例中的数据。针对本项目代码或文档本身的主张，可通过仓库 Issue 提出。
 
 ---
 
@@ -77,6 +99,10 @@ query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN�
 
 ## 向量模型
 
+推理内核走 **cgo → C++** 静态链接：`algo/qztfm.cpp` 提供线性层、LayerNorm、Attention、FFN 等算子，
+Go 侧只做编排与并行调度，没有 ONNX / PyTorch 运行时依赖，也没有 Python 进程。同一份二进制在
+`linux-amd64` 上开箱即用，交叉编译时记得带上 `CGO_ENABLED=1` 与 g++。
+
 内置五个模型，顺序固定，第一个是默认、也是多数场景的推荐：
 
 | # | 模型 | 维度 | 体积 | 池化 | 语言 | 开源地址 |
@@ -89,7 +115,7 @@ query → 规范化 → C++ 分词 → 并行召回（倒排 BM25 / 向量 ANN�
 
 两种部署形态：
 
-- **本地部署（`provider: local`）**：纯 Go CPU 推理，不需要 Python、ONNX Runtime 或 libtorch。二进制自己解析 `model.pt` / `pytorch_model.bin` / `model.safetensors`，直接跑 Transformer 前向。模型**动态下载**：先探测 **Hugging Face 官方**，不可达则自动切 `hf-mirror.com`，下载中途失败也会换源重试，文件按 `.part` 原子改名落盘。模型所需文件（权重、`tokenizer.json`、`config.json`、pooling 配置）一并下载。
+- **本地部署（`provider: local`）**：cgo → C++ 内核 CPU 推理（`internal/embedding/tfm_cgo.go` 调 `algo/qztfm.cpp`），不需要 Python、ONNX Runtime 或 libtorch。二进制自己解析 `model.pt` / `pytorch_model.bin` / `model.safetensors`，直接跑 Transformer 前向。模型**动态下载**：先探测 **Hugging Face 官方**，不可达则自动切 `hf-mirror.com`，下载中途失败也会换源重试，文件按 `.part` 原子改名落盘。模型所需文件（权重、`tokenizer.json`、`config.json`、pooling 配置）一并下载。
 - **OpenAI 兼容（`provider: openai`）**：任何 `/v1/embeddings` 服务都能接，OpenAI、硅基流动、DashScope、vLLM、Ollama、Xinference 等。
 
 ### 节点级配置
@@ -178,14 +204,12 @@ nodes:
 - 启动时 `LoadDiscovered` 从池里补种：优先扫这些域名的 sitemap 找内容页，兜底入队站点根地址。
 - 池是调度元数据，由主节点持有，后台「种子站点 → 发现域名池」按节点展示。
 
-## 布局
-
 ## 目录
 
 ```
 cmd/queryza/          程序入口（角色、参数、依赖装配）
 internal/config/      配置加载 + 节点级覆盖 + 运行时热更新
-internal/store/       MySQL schema / 连接、Redis 封装
+internal/store/       逻辑表结构（唯一定义）+ 多方言 DDL、SQL 方言重写、连接、Redis 封装
 internal/algo/        cgo 封装 C++ 算法
 internal/embedding/   模型目录、Hub 下载、分词器、权重解析、推理、Provider 管理
 internal/crawler/     抓取器（请求头/代理组/robots）、HTML 解析、Frontier、主循环
@@ -196,25 +220,26 @@ internal/api/         单端口路由、管理 API、内部 API
 internal/auth/        API Key 与管理员登录态
 algo/                 C++ 算法源码
 frontend/admin/       Vue 3 管理后台（内嵌）
-seeds/seeds.json      基本索引表（种子站点）
+seeds/seeds.json      种子站点表
 configs/config.yaml   系统配置
+configs/config.pgsql.yaml  PostgreSQL 示例配置
 ```
 
 ## 依赖
 
 - Go 1.21+
-- g++（C++17）
-- MySQL / MariaDB
+- **g++（C++17）**：Transformer 前向内核是 C++ 实现（`algo/qztfm.cpp`），通过 **cgo 静态链接**进 `algo/libqzalgo.a`，再链进主程序。构建机必须有 g++，产出的二进制运行时不依赖 C++ 动态库。
+- 存储：**MySQL 8 / MariaDB 10.5+** 或 **PostgreSQL 13+**（`database.engine: mysql | pgsql`）
 - Redis
-- 本地部署向量模型不需要额外运行时（纯 Go 推理），每个模型约 200 MB 磁盘
+- 本地向量模型不需要额外运行时（推理内核已静态链接进二进制），每个模型约 200 MB 磁盘
 
 ## 安装（预编译包）
 
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.1.4-linux-amd64.tar.gz
-cd queryza-0.1.4-linux-amd64
+tar -xzf queryza-0.2.0-linux-amd64.tar.gz
+cd queryza-0.2.0-linux-amd64
 
 # 准备依赖：MySQL/MariaDB + Redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -228,6 +253,9 @@ mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
 
 预编译二进制已静态链接 C++ 算法层，不依赖 `libqzalgo.so`，只需系统具备
 glibc / libstdc++（主流发行版默认自带）。
+
+用 PostgreSQL 时只建空库（`CREATE DATABASE queryza;`），把 `database.engine` 设为 `pgsql`
+并给出 `postgres://` DSN，表由程序自己创建。`configs/config.pgsql.yaml` 是现成的样例。
 
 ## 从源码构建
 
@@ -405,14 +433,73 @@ curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
 
 内容型列表（文档、抓取日志）由主节点按需通过 `/internal/docs`、`/internal/logs` 向对应节点实时拉取，主节点不存文档/日志副本，只做调度。
 
+## db 节点（数据库节点）
+
+除 `master` / `node` 外，节点类型还支持 **`db`**：专门承载数据库的节点，可以跑 MySQL 也可以跑 PostgreSQL。
+
+| 角色 | 职责 |
+|---|---|
+| `master` | 调度、分配分片、生成 DDL、提供管理后台 |
+| `node` | 抓取 + 建索引 + 检索计算 |
+| `db` | **承载数据库**；表由主节点生成、**在本节点执行**；默认也承担归属给它的算法 |
+
+设计上把「表结构」和「建表动作」分开：
+
+1. **表结构只在主节点定义**（`internal/store/schema.go`），是唯一事实来源；
+2. 主节点按目标引擎渲染成 DDL，通过 `POST /internal/ddl {"engine":"pgsql"}` 下发；
+3. **db 节点拿到语句后自己执行建表**——节点连的是它自己的库，主节点不代跑。
+
+```yaml
+# db 节点配置
+database:
+  engine: pgsql                      # mysql | pgsql
+  dsn: "postgres://user:pass@127.0.0.1:5432/queryza?sslmode=disable"
+cluster:
+  role: db
+  node_id: db-pg-1
+  master_addrs: ["http://10.0.0.1:8080"]
+```
+
+启动日志会明确打印取到了多少条 DDL：
+
+```
+db 节点已按主节点下发的 42 条 DDL 完成初始化（引擎=pgsql，共 16 张表）
+```
+
+主节点取不到（还没起来 / 尚未领密钥）时自动回退本地 schema，节点不会起不来。
+
+### 把库分给某个节点
+
+一个集群可以挂多个库（例如 MySQL 热库 + PG 归档库）。在后台或通过 API 指定归属：
+
+```bash
+# 查看现有节点与库归属
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admin/databases
+
+# 把 queryza_main 这个库交给 db-pg-1，算法也在它上面跑
+curl -X POST http://127.0.0.1:8080/api/v1/admin/databases \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"queryza_main","engine":"pgsql","owner_node_id":"db-pg-1","role":"primary","algo":true}'
+```
+
+**归属节点就是跑算法的节点**：主节点在做分片分配时只把该节点作为候选
+（`availableNodes` → `DatabaseOwner`），建表、索引、检索都落在它身上；
+`algo: false` 表示这个节点只存数据、不参与计算。归属变更后分片会在下次同步时按新归属调整。
+
 ## 配置要点
 
 | 配置 | 说明 |
 |---|---|
 | `server.admin_path_random` | 为 true 时启动随机生成 admin 路径 |
+| `database.engine` | `mysql` 或 `pgsql`，决定方言与建表语句；db 节点据此声明承载哪种库 |
 | `crawler.mode` | `targeted` 只抓种子站点、关闭域名自发现；`full` 全网扩散 |
-| `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖 |
-| `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON） |
+| `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖。UA 不在此处设置 |
+| `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.2` |
+| `crawler.proxy_enabled` | **默认 false**。代理池总开关，关闭时配了代理也不用 |
+| `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON），仅在 `proxy_enabled: true` 时生效 |
+| `crawler.snippet_only` | **默认 false**。为 true 时只存标题 + 正文前缀，不落全文 |
+| `crawler.snippet_only_len` | 只存摘要模式保留的字数，默认 480 |
+| `crawler.per_domain_interval_ms` | 同域最小间隔；站点 `Crawl-delay` 更大时自动取站点值 |
 | `crawler.block_domains` | 黑名单，两种模式均生效 |
 | `crawler.sitemap` | 启动抓取时自动扫描 sitemap |
 | `crawler.sitemap_max_urls` | 站点地图导入的每域名条数上限，默认 3000 |
@@ -432,6 +519,9 @@ curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
 
 ### 代理组配置
 
+> 代理池**默认关闭**。只有 `crawler.proxy_enabled: true` 时下面的配置才会生效；
+> 开关在后台「配置」里也能改，保存后抓取器立刻热替换。
+
 代理组存在数据库 `system_config` 表（key=`proxy_groups`），格式：
 
 ```json
@@ -441,7 +531,10 @@ curl -X POST -H "X-API-Key: qz_xxx" -H "Content-Type: application/json" \
 }
 ```
 
-然后 `crawler.proxy_group: "default"` 或节点级覆盖。抓取时按轮询选取代理。
+然后 `crawler.proxy_group: "default"` 或节点级覆盖。开启后抓取时按轮询选取代理。
+
+> 提醒：用代理隐藏来源、绕过站点的封禁或限流决策，属于 [TERMS.md](TERMS.md) 第 3.2 条禁止的行为。
+> 该能力只为测试、跨境访问、企业内网等正当场景保留，开启即表示你确认场景合法并自行承担后果。
 
 ### 节点级配置
 
@@ -462,6 +555,8 @@ nodes:
 
 ## 已知限制
 
+- **PostgreSQL 支持范围**：建表、文档写入、倒排、队列租约、检索这些核心链路已双引擎跑通（`go test -tags pgintegration` 可验证）。`information_schema` 增量迁移与列补齐只对 MySQL 生效；从旧 MySQL 库迁到 PG 需要重新抓取或自行导数。
+- **默认可识别 UA 会被站点拒绝**：部分站点对非浏览器 UA 直接 403，这是「不伪装」的固有代价。需要时可显式 `ua_override: true`，但请先确认合法性与站点条款。
 - 向量索引是内存索引，有条数上限（默认 10 万条，另受 768 MB 预算约束）；超出后只索引最新文档，统计里会标记为截断。
 - HNSW 是近似检索：`ef=96` 时召回约 99%，不是精确解。
 - 中心调度为单点，无自动主备切换。
@@ -483,6 +578,17 @@ nodes:
 | 鉴权 | 无签名 / 伪造签名 / 未注册节点均返回 401 |
 | 规则命中 | cnblogs、ithome、infoq、jianshu、douban、sspai 等按各自规则抽取 |
 | 向量 | `awaembedding-v1-flash` 本地推理，256 维 int8，3467 篇全部完成向量化；HNSW 建图 0.6 s，500 候选召回 0.57 ms，缓存命中端到端约 7ms |
+
+### 0.2.0：抓取质量与双引擎（实测）
+
+| 项目 | 结果 |
+|---|---|
+| 抓取质量（对比 0.1.4） | 索引 10,271 → **32,051 篇**（26 个域名）；关键词命中 73 → **625**；列表类 URL 9 → 37；短页占比 22.2% → **14.7%**；导航文案污染 2.33% → **0.47%** |
+| 摘要起点 | 622 条结果里 349 条（56%）关键词首现在 160 字之后；旧逻辑必然跳离正文开头，新逻辑 100% 从首句开始 |
+| 检索延迟 | 冷查询 84–139 ms，热缓存 3–30 ms |
+| PostgreSQL | 同一实例抓取入库 **330 篇 / 201,676 条倒排 / 74,014 个词项**；检索「DeepSeek」4 命中、「教程」72 命中 |
+| db 节点 | 主节点下发 42 条 DDL，节点侧建出 16 张表；`queryza_main` 归属 `db-pg-1`，算法同节点执行 |
+| 合规默认值 | robots 强制、Crawl-delay 取大、代理与 UA 默认关闭，均有单测覆盖 |
 
 ### 性能（0.1.1 优化后）
 

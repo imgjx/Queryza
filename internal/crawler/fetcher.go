@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,15 +24,27 @@ type FetchResult struct {
 	ViaProxy    string
 }
 
-// Fetcher 负责单页抓取：可配请求头、代理组（轮询）、robots 遵循。
+// defaultUA 默认标识：可识别、可追溯、带项目地址。抓取一律用它，
+// 除非使用者显式打开 ua_override 并给出自己的 UA 池。
+const defaultUA = "QueryzaBot/0.2 (+https://github.com/imgjx/Queryza)"
+
+// Fetcher 负责单页抓取：请求头、可选代理池、robots 强制遵循、同域限速。
+// robots.txt 不可关闭：这是硬约束，不是配置项。
 type Fetcher struct {
-	headers       map[string]string
+	headers map[string]string
+
+	uaMu   sync.RWMutex
+	uaOn   bool
+	uaPool []string
+	uaRR   uint64
+
+	proxyMu       sync.RWMutex
 	proxies       []string
 	rr            uint64
 	timeout       time.Duration
-	respectRobots bool
 	clients       sync.Map // proxy -> *http.Client
 	robots        sync.Map // host -> *robotsEntry
+	loading       sync.Map // host -> struct{}，robots 并发加载去重
 	noProxyClient *http.Client
 
 	// 同域最小请求间隔，避免把站点打出 429
@@ -42,29 +55,57 @@ type Fetcher struct {
 
 type robotsEntry struct {
 	rules   []robotsRule
+	delay   time.Duration // 站点声明的 Crawl-delay（未声明为 0）
 	expires time.Time
 }
 
 type robotsRule struct {
 	allow bool
 	path  string
-	delay time.Duration
 }
 
-func NewFetcher(headers map[string]string, proxies []string, timeoutSec int, respectRobots bool, perDomainMS int) *Fetcher {
+func NewFetcher(headers map[string]string, proxies []string, timeoutSec int, perDomainMS int, uaOn bool, uaPool []string) *Fetcher {
 	if timeoutSec <= 0 {
 		timeoutSec = 15
 	}
 	f := &Fetcher{
-		headers:       headers,
-		proxies:       proxies,
-		timeout:       time.Duration(timeoutSec) * time.Second,
-		respectRobots: respectRobots,
-		gateNext:      map[string]time.Time{},
+		headers:  headers,
+		proxies:  proxies,
+		timeout:  time.Duration(timeoutSec) * time.Second,
+		uaOn:     uaOn,
+		uaPool:   cleanList(uaPool),
+		gateNext: map[string]time.Time{},
 	}
 	f.gateGapN.Store(int64(perDomainMS) * int64(time.Millisecond))
 	f.noProxyClient = &http.Client{Timeout: f.timeout, Transport: f.transport("")}
 	return f
+}
+
+func cleanList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if v := strings.TrimSpace(s); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// SetUA 热更新 UA 策略：enabled=false 时忽略任何自定义 UA，统一用 defaultUA。
+func (f *Fetcher) SetUA(enabled bool, pool []string) {
+	f.uaMu.Lock()
+	f.uaOn = enabled
+	f.uaPool = cleanList(pool)
+	f.uaMu.Unlock()
+}
+
+func (f *Fetcher) pickUA() string {
+	f.uaMu.RLock()
+	defer f.uaMu.RUnlock()
+	if f.uaOn && len(f.uaPool) > 0 {
+		return f.uaPool[int(atomic.AddUint64(&f.uaRR, 1))%len(f.uaPool)]
+	}
+	return defaultUA
 }
 
 func (f *Fetcher) transport(proxy string) *http.Transport {
@@ -95,11 +136,37 @@ func (f *Fetcher) client(proxy string) *http.Client {
 }
 
 func (f *Fetcher) pickProxy() string {
-	if len(f.proxies) == 0 {
+	f.proxyMu.RLock()
+	n := len(f.proxies)
+	if n == 0 {
+		f.proxyMu.RUnlock()
 		return ""
 	}
-	n := atomic.AddUint64(&f.rr, 1)
-	return f.proxies[int(n)%len(f.proxies)]
+	i := int(atomic.AddUint64(&f.rr, 1) % uint64(n))
+	p := f.proxies[i]
+	f.proxyMu.RUnlock()
+	return p
+}
+
+// SetProxies 运行时替换代理池（代理组切换 / 后台改代理列表后热生效）。
+// 空切片表示直连。
+func (f *Fetcher) SetProxies(list []string) {
+	cp := make([]string, 0, len(list))
+	for _, p := range list {
+		if s := strings.TrimSpace(p); s != "" {
+			cp = append(cp, s)
+		}
+	}
+	f.proxyMu.Lock()
+	f.proxies = cp
+	f.proxyMu.Unlock()
+}
+
+// ProxyCount 当前代理池大小。
+func (f *Fetcher) ProxyCount() int {
+	f.proxyMu.RLock()
+	defer f.proxyMu.RUnlock()
+	return len(f.proxies)
 }
 
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) *FetchResult {
@@ -114,8 +181,14 @@ func (f *Fetcher) FetchScheduled(ctx context.Context, rawURL string) *FetchResul
 // TakeSlot 若该域名当前可发起请求，则预约下一个时隙并返回 true。
 // 由调度器在派发前调用，把「等间隔」放到派发侧，避免 worker 空转。
 func (f *Fetcher) TakeSlot(host string) bool {
-	gap := f.gap()
-	if gap <= 0 || host == "" {
+	if host == "" {
+		return true
+	}
+	// 首见的域名先同步取一次 robots（含 Crawl-delay），否则派发节奏会按
+	// 全局间隔跑，等真正发请求才发现站点要求更慢，白冲几发。
+	f.ensureRobots(context.Background(), "https", host)
+	gap := f.effectiveGap(host)
+	if gap <= 0 {
 		return true
 	}
 	f.gateMu.Lock()
@@ -139,15 +212,17 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 		return res
 	}
 
-	if throttle && !f.waitDomain(ctx, u.Host) {
-		res.Err = ctx.Err()
+	// robots.txt 强制遵循（不可关闭）。放在限速之前：拉规则的同时拿到站点
+	// 声明的 Crawl-delay，本次请求就能按站点的要求等，而不是先冲一下再说。
+	if !f.allowed(ctx, u) {
+		res.Err = fmt.Errorf("robots.txt 禁止抓取")
+		res.Status = -1
 		res.DurationMS = int(time.Since(start).Milliseconds())
 		return res
 	}
 
-	if f.respectRobots && !f.allowed(ctx, u) {
-		res.Err = fmt.Errorf("robots.txt 禁止抓取")
-		res.Status = -1
+	if throttle && !f.waitDomain(ctx, u.Host) {
+		res.Err = ctx.Err()
 		res.DurationMS = int(time.Since(start).Milliseconds())
 		return res
 	}
@@ -160,11 +235,13 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 		return res
 	}
 	for k, v := range f.headers {
+		// UA 一律由 pickUA 决定：默认是可识别标识，只有显式开启 ua_override 才用自定义池
+		if strings.EqualFold(k, "User-Agent") {
+			continue
+		}
 		req.Header.Set(k, v)
 	}
-	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "QueryzaBot/1.0 (+https://example.local/bot)")
-	}
+	req.Header.Set("User-Agent", f.pickUA())
 
 	resp, err := f.client(proxy).Do(req)
 	if err != nil {
@@ -186,42 +263,70 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 	return res
 }
 
-// allowed 基于 robots.txt 判断；抓取失败/不存在时默认放行。
+// allowed 基于 robots.txt 判断；抓不到 robots（404/超时）视为放行，
+// 但一旦拿到明确规则就严格执行，没有「忽略 robots」的开关。
 func (f *Fetcher) allowed(ctx context.Context, u *url.URL) bool {
-	host := u.Host
-	if v, ok := f.robots.Load(host); ok {
-		e := v.(*robotsEntry)
-		if time.Now().Before(e.expires) {
-			return matchRobots(e.rules, u.Path)
-		}
+	f.ensureRobots(ctx, u.Scheme, u.Host)
+	if v, ok := f.robots.Load(u.Host); ok {
+		return matchRobots(v.(*robotsEntry).rules, u.Path)
 	}
-	rules := f.loadRobots(ctx, u)
-	f.robots.Store(host, &robotsEntry{rules: rules, expires: time.Now().Add(time.Hour)})
-	return matchRobots(rules, u.Path)
+	return true
 }
 
-func (f *Fetcher) loadRobots(ctx context.Context, u *url.URL) []robotsRule {
-	robotsURL := u.Scheme + "://" + u.Host + "/robots.txt"
+// ensureRobots 确保该 host 的 robots 规则与 Crawl-delay 已加载（幂等，带超时）。
+func (f *Fetcher) ensureRobots(ctx context.Context, scheme, host string) {
+	if v, ok := f.robots.Load(host); ok && time.Now().Before(v.(*robotsEntry).expires) {
+		return
+	}
+	if _, busy := f.loading.LoadOrStore(host, struct{}{}); busy {
+		return
+	}
+	defer f.loading.Delete(host)
+
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	rules, delay := f.loadRobots(lctx, scheme, host)
+	f.robots.Store(host, &robotsEntry{rules: rules, delay: delay, expires: time.Now().Add(time.Hour)})
+}
+
+// hostDelay 返回站点声明的 Crawl-delay（未声明或未加载为 0）。
+func (f *Fetcher) hostDelay(host string) time.Duration {
+	if v, ok := f.robots.Load(host); ok {
+		if e := v.(*robotsEntry); time.Now().Before(e.expires) {
+			return e.delay
+		}
+	}
+	return 0
+}
+
+func (f *Fetcher) loadRobots(ctx context.Context, scheme, host string) ([]robotsRule, time.Duration) {
+	if scheme == "" {
+		scheme = "https"
+	}
+	robotsURL := scheme + "://" + host + "/robots.txt"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, robotsURL, nil)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
-	req.Header.Set("User-Agent", "QueryzaBot/1.0")
+	req.Header.Set("User-Agent", defaultUA)
 	resp, err := f.client("").Do(req)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil
+		return nil, 0
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	return parseRobots(string(b))
 }
 
-func parseRobots(body string) []robotsRule {
+// parseRobots 解析 robots.txt：同时支持 * 段与专门写给 QueryzaBot 的段
+// （站点点名要求时优先级一致、规则合并），并取出最大的 Crawl-delay。
+func parseRobots(body string) ([]robotsRule, time.Duration) {
 	var rules []robotsRule
-	inStar := false
+	var delay time.Duration
+	inScope := false
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -235,24 +340,27 @@ func parseRobots(body string) []robotsRule {
 		v := strings.TrimSpace(line[idx+1:])
 		switch k {
 		case "user-agent":
-			inStar = (v == "*")
+			ua := strings.ToLower(v)
+			inScope = ua == "*" || strings.Contains(ua, "queryza")
 		case "disallow":
-			if inStar && v != "" {
+			if inScope && v != "" {
 				rules = append(rules, robotsRule{allow: false, path: v})
 			}
 		case "allow":
-			if inStar && v != "" {
+			if inScope && v != "" {
 				rules = append(rules, robotsRule{allow: true, path: v})
 			}
 		case "crawl-delay":
-			if inStar {
-				if d, err := time.ParseDuration(v + "s"); err == nil {
-					rules = append(rules, robotsRule{allow: true, path: "", delay: d})
+			if inScope {
+				if sec, err := strconv.ParseFloat(v, 64); err == nil && sec > 0 {
+					if d := time.Duration(sec * float64(time.Second)); d > delay {
+						delay = d
+					}
 				}
 			}
 		}
 	}
-	return rules
+	return rules, delay
 }
 
 func matchRobots(rules []robotsRule, path string) bool {
@@ -272,9 +380,19 @@ func matchRobots(rules []robotsRule, path string) bool {
 	return allow
 }
 
-// waitDomain 保证同一域名两次请求之间至少间隔 gateGap。
-func (f *Fetcher) waitDomain(ctx context.Context, host string) bool {
+// effectiveGap 同域请求间隔 = max(配置间隔, 站点声明的 Crawl-delay)。
+// 全局的 400ms 不允许把站点明确写下的 Crawl-delay: 5 盖掉。
+func (f *Fetcher) effectiveGap(host string) time.Duration {
 	gap := f.gap()
+	if d := f.hostDelay(host); d > gap {
+		gap = d
+	}
+	return gap
+}
+
+// waitDomain 保证同一域名两次请求之间至少间隔 effectiveGap。
+func (f *Fetcher) waitDomain(ctx context.Context, host string) bool {
+	gap := f.effectiveGap(host)
 	if gap <= 0 || host == "" {
 		return true
 	}

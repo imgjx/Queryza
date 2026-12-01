@@ -8,10 +8,23 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 )
 
-type DB struct{ *sql.DB }
+// DB 包一层 database/sql，记住底层引擎，便于按方言分派。
+// pgsql 走驱动程序包装（见 dialect.go），SQL 语句在驱动层被重写，
+// 业务代码里的 ? 占位符与 MySQL 专有写法都不用改。
+type DB struct {
+	*sql.DB
+	engine string
+}
 
-func OpenDB(dsn string, maxOpen, maxIdle, lifeSec int) (*DB, error) {
-	db, err := sql.Open("mysql", dsn)
+// OpenDB 按引擎打开数据库。engine 支持 mysql / pgsql（postgres、pg 都认）。
+func OpenDB(engine, dsn string, maxOpen, maxIdle, lifeSec int) (*DB, error) {
+	eng := NormalizeEngine(engine)
+	driverName := "mysql"
+	if eng == string(Postgres) {
+		registerPG()
+		driverName = pgDriverName
+	}
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -27,211 +40,27 @@ func OpenDB(dsn string, maxOpen, maxIdle, lifeSec int) (*DB, error) {
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
-	return &DB{db}, nil
+	return &DB{DB: db, engine: eng}, nil
 }
 
-var schema = []string{
-	`CREATE TABLE IF NOT EXISTS documents (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		url VARCHAR(768) NOT NULL,
-		url_hash CHAR(64) NOT NULL,
-		domain VARCHAR(255) NOT NULL,
-		title VARCHAR(512) NOT NULL DEFAULT '',
-		content MEDIUMTEXT,
-		content_len INT NOT NULL DEFAULT 0,
-		http_status INT NOT NULL DEFAULT 0,
-		fetched_at DATETIME NOT NULL,
-		content_hash CHAR(64) NOT NULL DEFAULT '',
-		simhash BIGINT NOT NULL DEFAULT 0,
-		embedding LONGBLOB,
-		embedding_dim INT NOT NULL DEFAULT 0,
-		site_weight DOUBLE NOT NULL DEFAULT 1,
-		dynamic_weight DOUBLE NOT NULL DEFAULT 1,
-		trust_score DOUBLE NOT NULL DEFAULT 0,
-		spam_score DOUBLE NOT NULL DEFAULT 0,
-		is_hot TINYINT NOT NULL DEFAULT 0,
-		index_status TINYINT NOT NULL DEFAULT 1,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		UNIQUE KEY uk_url_hash (url_hash),
-		KEY idx_domain (domain),
-		KEY idx_content_hash (content_hash),
-		KEY idx_fetched (fetched_at),
-		KEY idx_hot (is_hot),
-		KEY idx_simhash (simhash)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+// Engine 当前存储引擎（mysql / pgsql）。
+func (d *DB) Engine() string { return d.engine }
 
-	`CREATE TABLE IF NOT EXISTS postings (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		term VARCHAR(80) NOT NULL,
-		doc_id BIGINT NOT NULL,
-		tf INT NOT NULL DEFAULT 1,
-		UNIQUE KEY uk_term_doc (term, doc_id),
-		KEY idx_doc (doc_id)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+// IsPostgres 是否 PostgreSQL。
+func (d *DB) IsPostgres() bool { return d.engine == string(Postgres) }
 
-	`CREATE TABLE IF NOT EXISTS terms (
-		term VARCHAR(80) NOT NULL PRIMARY KEY,
-		df INT NOT NULL DEFAULT 0
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS seeds (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		url VARCHAR(768) NOT NULL,
-		url_hash CHAR(64) NOT NULL,
-		domain VARCHAR(255) NOT NULL,
-		name VARCHAR(255) NOT NULL DEFAULT '',
-		category VARCHAR(64) NOT NULL DEFAULT '',
-		weight DOUBLE NOT NULL DEFAULT 1,
-		enabled TINYINT NOT NULL DEFAULT 1,
-		depth INT NOT NULL DEFAULT 2,
-		last_crawled_at DATETIME NULL,
-		UNIQUE KEY uk_url_hash (url_hash),
-		KEY idx_domain (domain)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	// 发现域名池：抓取过程中从页面链接里捞到的站点，自动登记到这里。
-	// 重启后从这里继续抓，不再回退到 seeds.json 的原始种子慢慢重爬。
-	// 调度元数据，由主节点持有；node_id 记录首次发现它的节点。
-	`CREATE TABLE IF NOT EXISTS discovered_domains (
-		domain VARCHAR(255) NOT NULL PRIMARY KEY,
-		source_domain VARCHAR(255) NOT NULL DEFAULT '',
-		node_id VARCHAR(64) NOT NULL DEFAULT '',
-		status VARCHAR(16) NOT NULL DEFAULT 'new',
-		docs INT NOT NULL DEFAULT 0,
-		pages INT NOT NULL DEFAULT 0,
-		first_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-		KEY idx_status (status),
-		KEY idx_node (node_id)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS nodes (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		node_id VARCHAR(64) NOT NULL,
-		name VARCHAR(128) NOT NULL DEFAULT '',
-		addr VARCHAR(255) NOT NULL DEFAULT '',
-		role VARCHAR(32) NOT NULL DEFAULT 'node',
-		status VARCHAR(32) NOT NULL DEFAULT 'unknown',
-		weight DOUBLE NOT NULL DEFAULT 1,
-		doc_count BIGINT NOT NULL DEFAULT 0,
-		last_heartbeat DATETIME NULL,
-		is_self TINYINT NOT NULL DEFAULT 0,
-		config MEDIUMTEXT,
-		UNIQUE KEY uk_node_id (node_id)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS domain_assignments (
-		domain VARCHAR(255) NOT NULL PRIMARY KEY,
-		node_id VARCHAR(64) NOT NULL,
-		weight DOUBLE NOT NULL DEFAULT 1,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	// 域名副本：同一域名可落在多个节点，role=primary 的副本对外提供检索
-	`CREATE TABLE IF NOT EXISTS domain_replicas (
-		domain VARCHAR(255) NOT NULL,
-		shard INT NOT NULL DEFAULT 0,
-		node_id VARCHAR(64) NOT NULL,
-		role VARCHAR(16) NOT NULL DEFAULT 'replica',
-		weight DOUBLE NOT NULL DEFAULT 1,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		PRIMARY KEY (domain, shard, node_id),
-		KEY idx_node (node_id),
-		KEY idx_role (role)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	// 域名分片策略：某个域名文档量太大时拆成多个分片，分片落在不同节点
-	`CREATE TABLE IF NOT EXISTS domain_shards (
-		domain VARCHAR(255) NOT NULL,
-		shards INT NOT NULL DEFAULT 1,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-		PRIMARY KEY (domain)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	// 节点加入令牌：一次性，短期有效
-	`CREATE TABLE IF NOT EXISTS node_tokens (
-		token CHAR(48) NOT NULL PRIMARY KEY,
-		node_id VARCHAR(64) NOT NULL,
-		expires_at DATETIME NOT NULL,
-		used TINYINT NOT NULL DEFAULT 0,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		KEY idx_node (node_id)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS api_keys (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		key_hash CHAR(64) NOT NULL,
-		key_prefix VARCHAR(16) NOT NULL DEFAULT '',
-		name VARCHAR(128) NOT NULL DEFAULT '',
-		qps_limit INT NOT NULL DEFAULT 10,
-		daily_quota INT NOT NULL DEFAULT 10000,
-		daily_used INT NOT NULL DEFAULT 0,
-		result_max INT NOT NULL DEFAULT 50,
-		scopes VARCHAR(255) NOT NULL DEFAULT 'search',
-		enabled TINYINT NOT NULL DEFAULT 1,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		last_used_at DATETIME NULL,
-		UNIQUE KEY uk_key_hash (key_hash)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS crawl_queue (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		url VARCHAR(768) NOT NULL,
-		url_hash CHAR(64) NOT NULL,
-		domain VARCHAR(255) NOT NULL,
-		shard INT NOT NULL DEFAULT 0,
-		depth INT NOT NULL DEFAULT 0,
-		priority INT NOT NULL DEFAULT 0,
-		status VARCHAR(24) NOT NULL DEFAULT 'pending',
-		retries INT NOT NULL DEFAULT 0,
-		node_id VARCHAR(64) NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-		UNIQUE KEY uk_url_hash (url_hash),
-		KEY idx_status_prio (status, priority),
-		KEY idx_status_domain (status, domain),
-		KEY idx_domain (domain)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS crawl_logs (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		url VARCHAR(768) NOT NULL,
-		domain VARCHAR(255) NOT NULL DEFAULT '',
-		status VARCHAR(24) NOT NULL DEFAULT '',
-		http_code INT NOT NULL DEFAULT 0,
-		bytes INT NOT NULL DEFAULT 0,
-		error VARCHAR(512) NOT NULL DEFAULT '',
-		duration_ms INT NOT NULL DEFAULT 0,
-		node_id VARCHAR(64) NOT NULL DEFAULT '',
-		rule_id VARCHAR(32) NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		KEY idx_created (created_at),
-		KEY idx_domain (domain)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS query_logs (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		query VARCHAR(512) NOT NULL,
-		results INT NOT NULL DEFAULT 0,
-		latency_ms INT NOT NULL DEFAULT 0,
-		key_id BIGINT NOT NULL DEFAULT 0,
-		node_id VARCHAR(64) NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		KEY idx_created (created_at)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-
-	`CREATE TABLE IF NOT EXISTS system_config (
-		k VARCHAR(128) NOT NULL PRIMARY KEY,
-		v MEDIUMTEXT,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-}
-
+// Migrate 建表。DDL 由 schema.go 按引擎渲染；
+// db 节点也可以先把语句下发给节点、由节点自己执行（见 DDLStatements）。
 func (d *DB) Migrate() error {
-	for _, s := range schema {
+	for _, s := range DDLStatements(d.engine) {
 		if _, err := d.Exec(s); err != nil {
 			return fmt.Errorf("建表失败: %w", err)
 		}
+	}
+	// 下面的增量迁移依赖 information_schema 与 MySQL 专有语法，
+	// 只对 MySQL 生效；PostgreSQL 用完整 schema 建库，无需补列。
+	if d.engine != string(MySQL) {
+		return nil
 	}
 	// 增量索引：按域名轮转领取任务需要 (status,domain) 索引
 	d.ensureIndex("crawl_queue", "idx_status_domain", "KEY idx_status_domain (status, domain)")

@@ -16,7 +16,7 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 	allow map[string]bool, ck string, start time.Time) (*Result, error) {
 
 	N, avgdl := s.mem.Size()
-	k1, b := s.cfg.BM25K1, s.cfg.BM25B
+	k1, b := s.sc().BM25K1, s.sc().BM25B
 
 	// 词项 df
 	type termInfo struct {
@@ -62,7 +62,7 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 
 	// 向量召回（可选）
 	vec := map[int64]float64{}
-	if s.cfg.Hybrid && s.embedder != nil && s.embedder.Enabled() {
+	if s.sc().Hybrid && s.embedder != nil && s.embedder.Enabled() {
 		if qv, err := s.embedder.EmbedQuery(ctx, query); err == nil && len(qv) > 0 {
 			mode = "hybrid"
 			vec = s.vectorScores(ctx, qv, vecCandidates, allow)
@@ -71,10 +71,10 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 
 	cand := make(map[int64]float64, len(kw)+len(vec))
 	for id, v := range kw {
-		cand[id] += v * s.cfg.KeywordWeight
+		cand[id] += v * s.sc().KeywordWeight
 	}
 	for id, v := range vec {
-		cand[id] += v * s.cfg.VectorWeight
+		cand[id] += v * s.sc().VectorWeight
 	}
 	if len(cand) == 0 {
 		return &Result{Query: query, Tokens: tokens, Mode: mode, Total: 0,
@@ -123,11 +123,14 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 		}
 		age := now.Sub(fetched).Hours() / 24
 		fresh := math.Exp(-age / 30)
-		score := cand[id] + s.cfg.SiteWeightW*site + s.cfg.DynamicWeightW*dyn +
-			s.cfg.TrustWeightW*trust - s.cfg.SpamPenaltyW*spam + s.cfg.FreshnessW*fresh
+		tb, pb := positionalBoost(title, content, tokens)
+		// 与 SQL 检索路径保持一致：位置/标题权重乘性放大相关性分
+		rel := cand[id] * (1 + s.sc().TitleWeight*tb + s.sc().PositionWeight*pb)
+		score := rel + s.sc().SiteWeightW*site + s.sc().DynamicWeightW*dyn +
+			s.sc().TrustWeightW*trust - s.sc().SpamPenaltyW*spam + s.sc().FreshnessW*fresh
 
 		src := "keyword"
-		if _, ok := vec[id]; ok && s.cfg.Hybrid {
+		if _, ok := vec[id]; ok && s.sc().Hybrid {
 			if _, ok2 := kw[id]; ok2 {
 				src = "hybrid"
 			} else {
@@ -136,7 +139,7 @@ func (s *Searcher) searchMem(ctx context.Context, query string, tokens []string,
 		}
 		hits = append(hits, store.SearchHit{
 			DocID: id, URL: url, Title: title, Domain: domain,
-			Snippet: snippet(content, tokens, s.cfg.SnippetLen),
+			Snippet: snippet(content, tokens, s.sc().SnippetLen),
 			Score:   round4(score), BM25: round4(kw[id]), Vector: round4(vec[id]),
 			SiteWeight: site, FetchedAt: fetched.Format("2006-01-02 15:04"), Source: src,
 		})

@@ -68,11 +68,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/internal/docs", s.handleInternalDocs)
 	mux.HandleFunc("/internal/logs", s.handleInternalLogs)
 	mux.HandleFunc("/internal/owned", s.handleInternalOwned)
+	// 建表语句由主节点生成、节点执行
+	mux.HandleFunc("/internal/ddl", s.handleDDL)
 
-	// 子节点只提供内部接口：不带管理界面，也不对外暴露检索 API
-	if s.cfg.Cluster.Role == "node" {
+	// 子节点与 db 节点只提供内部接口：不带管理界面，也不对外暴露检索 API
+	if s.cfg.Cluster.Role == "node" || s.cfg.Cluster.Role == "db" {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			writeErr(w, http.StatusNotFound, "node 仅提供内部接口")
+			writeErr(w, http.StatusNotFound, s.cfg.Cluster.Role+" 仅提供内部接口")
 		})
 		return s.withCommon(mux)
 	}

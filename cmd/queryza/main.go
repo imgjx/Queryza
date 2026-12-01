@@ -84,11 +84,15 @@ func main() {
 	cfg.Cluster.Version = version
 	cfg.ApplyNodeOverride(cfg.Cluster.NodeID)
 
-	db, err := store.OpenDB(cfg.Database.DSN, cfg.Database.MaxOpenConns, cfg.Database.MaxIdleConns, cfg.Database.ConnMaxLifetime)
+	db, err := store.OpenDB(cfg.Database.Engine, cfg.Database.DSN, cfg.Database.MaxOpenConns, cfg.Database.MaxIdleConns, cfg.Database.ConnMaxLifetime)
 	if err != nil {
 		log.Fatalf("数据库: %v", err)
 	}
-	if err := db.Migrate(); err != nil {
+	// db 节点：建表语句由主节点生成、本节点执行（见 cluster.FetchDDL）。
+	// 其余角色保持本地迁移，单机可直接跑起来。
+	if cfg.Cluster.Role == "db" {
+		applyDDLFromMaster(cfg, db)
+	} else if err := db.Migrate(); err != nil {
 		log.Fatalf("初始化数据库: %v", err)
 	}
 	cache, err := store.OpenRedis(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB, cfg.Redis.PoolSize)
@@ -117,7 +121,7 @@ func main() {
 	searcher.SetVectorIndex(vecIdx)
 	searcher.SetHotCacheMax(int64(cfg.Limits.MaxHotCache))
 
-	proxies := loadProxyGroup(db, cfg.Crawler.ProxyGroup)
+	proxies := loadProxies(db, cfg)
 	cr := crawler.New(cfg, db, cache, cfg.Cluster.NodeID, proxies, indexer)
 
 	master := cluster.NewMaster(cfg, db, searcher)
@@ -161,7 +165,7 @@ func main() {
 	srv := api.NewServer(cfg, db, cache, cr, indexer, searcher, master, keys, adminAuth, nil)
 
 	// 子节点：先领取密钥，再按主地址表注册并保持心跳
-	if cfg.Cluster.Role == "node" && len(cfg.Cluster.MasterAddrs) > 0 {
+	if (cfg.Cluster.Role == "node" || cfg.Cluster.Role == "db") && len(cfg.Cluster.MasterAddrs) > 0 {
 		agent := cluster.NewAgent(cfg, cfg.Cluster.AdvertiseAddr)
 		srv.SetAgent(agent)
 		// 归属表落库：节点库没有分配表会误把自己当所有域名的主副本，导致重复抓全站
@@ -290,6 +294,7 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 		cr.SetConcurrency(cfg.Crawler.Concurrency)
 		cr.SetPerDomainIntervalMS(cfg.Crawler.PerDomainIntervalMS)
 		cr.SetMaxPages(cfg.Crawler.MaxPagesPerRun)
+		cr.SetProxies(loadProxies(db, cfg))
 	}
 	if ix != nil {
 		ix.Embedder().Reload(emb)
@@ -415,6 +420,51 @@ func loadProxyGroup(db *store.DB, name string) []string {
 		return nil
 	}
 	return groups[name]
+}
+
+// loadProxies 计算节点启动时生效的代理列表：DB 代理组 > 配置文件的代理组 > 直连池。
+// applyDDLFromMaster db 节点建表：向主节点要语句，自己在本地库执行。
+// 拿不到（主节点还没起来 / 尚未领取密钥）就回退本地 schema，保证节点不会起不来。
+func applyDDLFromMaster(cfg *config.Config, db *store.DB) {
+	masters := append([]string{}, cfg.Cluster.MasterAddrs...)
+	if len(masters) == 0 && cfg.Cluster.MasterAddr != "" {
+		masters = []string{cfg.Cluster.MasterAddr}
+	}
+	eng := store.NormalizeEngine(cfg.Database.Engine)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	stmts, err := cluster.FetchDDL(ctx, masters, cfg.Cluster.NodeID, cfg.Cluster.Secret, eng)
+	if err != nil || len(stmts) == 0 {
+		log.Printf("db 节点未取到主节点建表语句（%v），回退本地 schema", err)
+		if e := db.Migrate(); e != nil {
+			log.Fatalf("初始化数据库: %v", e)
+		}
+		return
+	}
+	for _, s := range stmts {
+		if _, e := db.Exec(s); e != nil {
+			log.Printf("执行建表语句失败: %v\n%s", e, s)
+		}
+	}
+	log.Printf("db 节点已按主节点下发的 %d 条 DDL 完成初始化（引擎=%s，共 %d 张表）",
+		len(stmts), eng, len(store.TableNames()))
+}
+
+func loadProxies(db *store.DB, cfg *config.Config) []string {
+	// 代理池默认关闭：没显式打开就一律直连，配了列表也不生效。
+	if !cfg.Crawler.ProxyEnabled {
+		return nil
+	}
+	if name := cfg.Crawler.ProxyGroup; name != "" {
+		if list := loadProxyGroup(db, name); len(list) > 0 {
+			return list
+		}
+		if list, ok := cfg.Crawler.ProxyGroups[name]; ok && len(list) > 0 {
+			return list
+		}
+	}
+	return cfg.Crawler.Proxies
 }
 
 func envOr(k, def string) string {

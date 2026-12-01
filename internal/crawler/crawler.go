@@ -84,6 +84,14 @@ type Crawler struct {
 	inflight  atomic.Int64
 	maxPages  atomic.Int64
 
+	// 动态 worker 池：Run 期间保存通道与 WaitGroup，SetConcurrency 调大时可即时扩容。
+	work      chan Task
+	idxCh     chan indexJob
+	fetchWG   *sync.WaitGroup
+	workerN   int
+	workerMu  sync.Mutex
+	runCancel context.CancelFunc
+
 	// sitemap 扫描状态（最近一次结果 + 是否在跑）
 	sm sitemapLast
 }
@@ -95,11 +103,11 @@ func New(cfg *config.Config, db *store.DB, cache *store.Cache, nodeID string, pr
 		cache:  cache,
 		nodeID: nodeID,
 		fetcher: NewFetcher(cfg.Crawler.DefaultHeaders, proxies, cfg.Crawler.TimeoutSec,
-			cfg.Crawler.RespectRobots, cfg.Crawler.PerDomainIntervalMS),
-		frontier:      NewFrontier(db, nodeID, cfg.Limits.CrawlQueueMax),
-		indexer:       indexer,
-		writer:        newBatchWriter(db),
-		knownDomains:  map[string]struct{}{},
+			cfg.Crawler.PerDomainIntervalMS, cfg.Crawler.UAOverride, uaPool(cfg)),
+		frontier:        NewFrontier(db, nodeID, cfg.Limits.CrawlQueueMax),
+		indexer:         indexer,
+		writer:          newBatchWriter(db),
+		knownDomains:    map[string]struct{}{},
 		discoveredPages: map[string]int{},
 	}
 	c.frontier.setSink(c.writer)
@@ -121,18 +129,34 @@ func (c *Crawler) SetMaxPages(n int) {
 }
 
 // SetConcurrency 运行时调整本节点抓取并发（线程数），下一次派发立即生效。
+// 不设人为上限：worker 池会按需扩容到该并发数（仅受机器资源约束）。
 func (c *Crawler) SetConcurrency(n int) {
 	if n <= 0 {
 		return
-	}
-	if n > 512 {
-		n = 512
 	}
 	c.concLimit.Store(int64(n))
 }
 
 // Concurrency 当前生效的并发数。
 func (c *Crawler) Concurrency() int { return int(c.concLimit.Load()) }
+
+// SetProxies 运行时替换代理池（代理组切换后热生效）。
+func (c *Crawler) SetProxies(list []string) { c.fetcher.SetProxies(list) }
+
+// SetUA 热更新 UA 策略（enabled=false 时强制回到可识别的 QueryzaBot 标识）。
+func (c *Crawler) SetUA(enabled bool, pool []string) { c.fetcher.SetUA(enabled, pool) }
+
+// uaPool 汇总自定义 UA：user_agents 列表 + 兼容旧配置的 user_agent 单值。
+func uaPool(cfg *config.Config) []string {
+	pool := append([]string{}, cfg.Crawler.UserAgents...)
+	if ua := strings.TrimSpace(cfg.Crawler.UserAgent); ua != "" {
+		pool = append(pool, ua)
+	}
+	return pool
+}
+
+// ProxyCount 当前代理池大小。
+func (c *Crawler) ProxyCount() int { return c.fetcher.ProxyCount() }
 
 // SetPerDomainIntervalMS 运行时调整同域请求间隔。
 func (c *Crawler) SetPerDomainIntervalMS(ms int) { c.fetcher.SetPerDomainIntervalMS(ms) }
@@ -199,9 +223,9 @@ func (c *Crawler) LoadSeeds(ctx context.Context) (int, error) {
 	return added, nil
 }
 
-// registerDiscovered 把抓取中发现的域名登记进「发现域名池」（异步、幂等、去重）。
-// 这样抓过的站点会沉淀下来，重启后从池继续，而不是回到原始种子重爬。
-func (c *Crawler) registerDiscovered(domain, source string) {
+// registerDiscovered 把抓取中发现的域名登记进「发现域名池」（异步、幂等、去重），
+// 并立即上报主节点完成分配（建立副本/分片归属），让新站点马上进入抓取体系。
+func (c *Crawler) registerDiscovered(_ context.Context, domain, source string) {
 	if domain == "" {
 		return
 	}
@@ -220,6 +244,12 @@ func (c *Crawler) registerDiscovered(domain, source string) {
 			c.dMu.Lock()
 			delete(c.knownDomains, domain)
 			c.dMu.Unlock()
+			return
+		}
+		// 站点发现后上报分配：主节点据此为本域名建立主副本/分片归属。
+		// 单机模式下 AssignDomain 返回本节点，无额外副作用。
+		if c.owner != nil {
+			c.owner.AssignDomain(domain)
 		}
 	}()
 }
@@ -343,22 +373,16 @@ func (c *Crawler) Run(ctx context.Context) {
 		}()
 	}
 
-	// 固定 worker 池，实际并发由 concLimit 控制，后台改配置无需重启
-	const maxWorkers = 256
-	work := make(chan Task, maxWorkers)
+	// 动态 worker 池：初始按当前并发数起 worker，运行中调大并发会即时扩容（不限上限）。
+	work := make(chan Task, 4096)
 	idxCh := make(chan indexJob, 2048)
-
 	var fetchWG sync.WaitGroup
-	for i := 0; i < maxWorkers; i++ {
-		fetchWG.Add(1)
-		go func() {
-			defer fetchWG.Done()
-			for t := range work {
-				c.process(ctx, t, idxCh)
-				c.inflight.Add(-1)
-			}
-		}()
-	}
+
+	c.workerMu.Lock()
+	c.work, c.idxCh, c.fetchWG = work, idxCh, &fetchWG
+	c.workerN = 0
+	c.workerMu.Unlock()
+	c.spawnWorkers(ctx, c.Concurrency())
 
 	// 索引写库与抓取解耦：抓取不再等事务提交，索引也可批量攒批
 	var idxWG sync.WaitGroup
@@ -378,6 +402,39 @@ func (c *Crawler) Run(ctx context.Context) {
 	fetchWG.Wait()
 	close(idxCh)
 	idxWG.Wait()
+
+	c.workerMu.Lock()
+	c.work, c.idxCh, c.fetchWG = nil, nil, nil
+	c.workerN = 0
+	c.workerMu.Unlock()
+}
+
+// spawnWorkers 把 worker 数扩到 n（只增不减）。运行时调大并发即靠它即时扩容，
+// 因此并发数不再受固定池大小限制。
+func (c *Crawler) spawnWorkers(ctx context.Context, n int) {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	if c.work == nil || c.fetchWG == nil || n <= c.workerN {
+		return
+	}
+	work, idxCh, wg := c.work, c.idxCh, c.fetchWG
+	for i := c.workerN; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range work {
+				c.process(ctx, t, idxCh)
+				c.inflight.Add(-1)
+			}
+		}()
+	}
+	c.workerN = n
+}
+
+func (c *Crawler) workerCount() int {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	return c.workerN
 }
 
 // dispatch 只把「该域名此刻允许发起请求」的任务放进 work，
@@ -385,15 +442,25 @@ func (c *Crawler) Run(ctx context.Context) {
 func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 	// 按域名分桶：队列里同一站点的链接往往成百上千连在一起，
 	// 若按顺序派发会被单个域名的间隔限制卡死（曾经只有 5 页/秒）。
-	const poolMax = 512
-	const lowWater = 256
-
 	buckets := map[string][]Task{}
 	lastDomains := time.Time{}
 	lastLog := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// 并发调大后即时扩容 worker 池，并随并发数放大在途缓冲，避免高并发下 worker 空转。
+		conc := int(c.concLimit.Load())
+		if conc > c.workerCount() {
+			c.spawnWorkers(ctx, conc)
+		}
+		poolMax := conc * 2
+		if poolMax < 1024 {
+			poolMax = 1024
+		}
+		lowWater := conc
+		if lowWater < 256 {
+			lowWater = 256
 		}
 		// 新入队的域名先落副本分配，否则不会出现在本节点的可领取白名单里
 		if c.owner != nil {
@@ -406,7 +473,7 @@ func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 			}
 		}
 
-		limit := c.concLimit.Load()
+		limit := int64(conc)
 		sent := 0
 		for dom, list := range buckets {
 			if c.inflight.Load() >= limit {
@@ -435,7 +502,10 @@ func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 		}
 		if total < lowWater && !c.overLimit() {
 			n := poolMax - total
-			if n > 64 {
+			if n > conc {
+				n = conc
+			}
+			if n < 64 {
 				n = 64
 			}
 			if tasks, err := c.frontier.Lease(ctx, n); err == nil && len(tasks) > 0 {
@@ -607,25 +677,10 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 		c.frontier.Done(ctx, t.ID)
 		return
 	}
-	if len(page.Text) < 30 {
-		c.bumpSkip()
-		c.frontier.Done(ctx, t.ID)
-		return
-	}
-	// 导航页 / 列表页：没定位到正文容器且链接文字占比高，不入索引（链接仍参与扩散）
-	if !page.Confident && page.LinkDensity > 0.45 {
-		c.bumpSkip()
-		c.frontier.Done(ctx, t.ID)
-		return
-	}
 
-	ch := sha256.Sum256([]byte(page.Text))
-	contentHash := hex.EncodeToString(ch[:])
-
-	tokens := algo.Tokenize(page.Title + " " + page.Text)
-
-	// 链接扩散先做，不等索引
-	if c.cfg.Crawler.Mode == "full" && t.Depth < c.cfg.Crawler.MaxDepth {
+	// 链接扩散先做：列表页 / 导航页同样承载链接，必须参与扩散（全网收）。
+	// 仅 meta robots 的 nofollow 会阻止链接扩散。
+	if !page.NoFollow && c.cfg.Crawler.Mode == "full" && t.Depth < c.cfg.Crawler.MaxDepth {
 		tasks := make([]Task, 0, len(page.Links))
 		seedsDepth := t.Depth + 1
 		for _, link := range page.Links {
@@ -644,7 +699,7 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 				if !c.isSeedDomain(ctx, h) {
 					depth = 0
 					// 新发现的域名沉淀进发现域名池，重启后从这里继续
-					c.registerDiscovered(h, t.Domain)
+					c.registerDiscovered(ctx, h, t.Domain)
 				}
 			}
 			tasks = append(tasks, Task{URL: link, URLHash: URLHash(link), Domain: h, Depth: depth, Priority: 10})
@@ -656,6 +711,22 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 		}
 	}
 	c.frontier.Done(ctx, t.ID)
+
+	// 收录判定：只排除 meta robots 明确禁止(noindex) 与内容过空的页面。
+	// 列表页 / 导航页不再丢弃——非文章页面同样收录（全网收）。
+	if page.NoIndex {
+		c.bumpSkip()
+		return
+	}
+	if len(page.Text) < 20 {
+		c.bumpSkip()
+		return
+	}
+
+	ch := sha256.Sum256([]byte(page.Text))
+	contentHash := hex.EncodeToString(ch[:])
+
+	tokens := algo.Tokenize(page.Title + " " + page.Text)
 
 	// 精确内容去重：内存集合挡住绝大多数重复页，未命中再落库核对
 	if c.alreadySeen(ctx, contentHash) {
@@ -671,7 +742,7 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 		Domain:        t.Domain,
 		Shard:         t.Shard,
 		Title:         page.Title,
-		Content:       page.Text,
+		Content:       c.storableContent(page.Text),
 		ContentLen:    len(tokens),
 		HTTPStatus:    res.Status,
 		FetchedAt:     time.Now(),
@@ -709,6 +780,25 @@ func (c *Crawler) writeIndex(j indexJob) {
 	c.mu.Lock()
 	c.stat.indexed++
 	c.mu.Unlock()
+}
+
+// storableContent 决定正文怎么落库。
+// snippet_only 开启时只保留前 N 字（默认 480），不存全文：硬盘占用大幅下降，
+// 也避免把整篇作品复制传播，检索仍靠词项统计完成，读者只能从摘要判断相关性，
+// 需要全文就回源站点。关闭时原样存全文。
+func (c *Crawler) storableContent(text string) string {
+	if !c.cfg.Crawler.SnippetOnly {
+		return text
+	}
+	n := c.cfg.Crawler.SnippetOnlyLen
+	if n <= 0 {
+		n = 480
+	}
+	rs := []rune(text)
+	if len(rs) <= n {
+		return text
+	}
+	return string(rs[:n])
 }
 
 // alreadySeen 判断内容是否已入库；内存命中直接返回，未命中查库并回填。

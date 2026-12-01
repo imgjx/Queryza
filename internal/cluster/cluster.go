@@ -116,6 +116,12 @@ type Master struct {
 	domMu   sync.Mutex
 	domains map[string][]string // nodeID -> 主副本域名
 	domAt   time.Time
+
+	// 库归属缓存：主库落在哪个节点，算法就在哪个节点跑。
+	// 分配是热路径，缓存 10 秒，避免每轮都查库。
+	dbMu      sync.Mutex
+	dbOwner   string
+	dbOwnerAt time.Time
 }
 
 type asgEntry struct {
@@ -951,16 +957,20 @@ func joinURL(base, path string) string {
 
 // ---------- 节点管理（后台） ----------
 
-func (m *Master) CreateNode(nodeID, name, addr string, weight float64) (string, string, error) {
+func (m *Master) CreateNode(nodeID, name, addr, role string, weight float64) (string, string, error) {
 	if nodeID == "" {
 		nodeID = "node-" + RandToken(3)
+	}
+	if role == "" {
+		role = "node"
 	}
 	// weight=0 表示「跟随节点自己上报」，非 0 则锁定为管理端设置
 	secret := RandToken(24)
 	_, err := m.db.Exec(`INSERT INTO nodes(node_id,name,addr,role,status,weight,enabled,secret,config)
-		VALUES(?,?,?,'node','pending',?,0,?,'')
-		ON DUPLICATE KEY UPDATE name=VALUES(name),addr=VALUES(addr),weight=VALUES(weight)`,
-		nodeID, name, addr, weight, secret)
+		VALUES(?,?,?,?,'pending',?,1,?,'')
+		ON DUPLICATE KEY UPDATE name=VALUES(name),addr=VALUES(addr),role=VALUES(role),
+			weight=VALUES(weight),enabled=1`,
+		nodeID, name, addr, role, weight, secret)
 	if err != nil {
 		return "", "", err
 	}
@@ -1431,4 +1441,55 @@ func (m *Master) SyncOwned(routes []OwnedRoute, shards map[string]int) {
 	m.shardMu.Lock()
 	m.shards = nil
 	m.shardMu.Unlock()
+}
+
+// FetchDDL 从主节点获取目标引擎的建表语句。
+// 表结构只在主节点定义，db 节点拿到语句后自己执行——建表这个动作不能由主节点代跑，
+// 因为节点连的是它自己的库。secret 为空时以未鉴权模式请求（主节点 RequireAuth=false 时可用）。
+func FetchDDL(ctx context.Context, masters []string, nodeID, secret, engine string) ([]string, error) {
+	body, _ := json.Marshal(map[string]string{"engine": engine})
+	var lastErr error
+	for _, base := range masters {
+		base = strings.TrimRight(strings.TrimSpace(base), "/")
+		if base == "" {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/internal/ddl", bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if secret != "" {
+			SignRequest(req, secret, nodeID, body)
+		}
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var out struct {
+			Engine     string   `json:"engine"`
+			Statements []string `json:"statements"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != 200 {
+			lastErr = fmt.Errorf("主节点返回 %d", resp.StatusCode)
+			continue
+		}
+		if len(out.Statements) == 0 {
+			lastErr = errors.New("主节点未返回建表语句")
+			continue
+		}
+		return out.Statements, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("未配置主节点地址")
+	}
+	return nil, lastErr
 }

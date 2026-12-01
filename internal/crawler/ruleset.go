@@ -139,7 +139,13 @@ var builtinRules = []*SiteRule{
 
 	{ID: "thepaper", Name: "澎湃新闻", Priority: 100, Domains: []string{"thepaper.cn"},
 		Content: []string{".news_txt", ".index_centent", ".article"},
-		Strip:   []string{".comment", ".related", ".share"}, Title: []string{"h1"}, MinLen: 100},
+		Strip: []string{".comment", ".related", ".share", ".recommend", ".hot_news", ".news_recommend",
+			".relate_news", ".news_relate", ".index_recommend", ".recommend_list"},
+		// 澎湃正文底部常挂「相关新闻/推荐」列表，若容器较大最容易被当成正文，
+		// 一个页面就会贡献多条无关命中。这里按 id/class 关键词整块剔除。
+		StripKW: []string{"recommend", "related", "relate", "hot-news", "hot_news", "hotnews",
+			"tuijian", "guess", "news-list", "list-news", "xinwen-list", "more-news", "sidebar"},
+		Title: []string{"h1"}, MinLen: 100},
 
 	{ID: "guokr", Name: "果壳", Priority: 100, Domains: []string{"guokr.com"},
 		Content: []string{".article-content", ".content", "article"},
@@ -480,7 +486,8 @@ var builtinRules = []*SiteRule{
 			"nav", "navbar", "menu", "footer", "sidebar", "aside", "widget",
 			"breadcrumb", "pagination", "pager", "copyright", "advert", "ad-",
 			"banner", "qrcode", "toolbar", "subscribe", "share", "sharebox",
-			"comment", "recommend", "related", "hot-list", "hotlist", "ranklist",
+			"comment", "recommend", "related", "relate", "hot-list", "hotlist", "ranklist",
+			"hot-news", "hot_news", "tuijian", "guess", "more-news", "news-list",
 			"login", "signin", "signup", "search-box", "searchbar", "popup",
 			"cookie", "newsletter", "social", "tag-list", "meta-info", "post-nav",
 		},

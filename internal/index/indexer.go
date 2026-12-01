@@ -148,11 +148,19 @@ func (ix *Indexer) indexOnce(ctx context.Context, doc *store.Document, tokens []
 		 http_status=VALUES(http_status),fetched_at=VALUES(fetched_at),content_hash=VALUES(content_hash),
 		 simhash=VALUES(simhash),site_weight=VALUES(site_weight),shard=VALUES(shard),index_status=1,id=LAST_INSERT_ID(id)`,
 		doc.URL, doc.URLHash, doc.Domain, doc.Shard, doc.Title, doc.Content, doc.ContentLen, doc.HTTPStatus,
-		doc.FetchedAt, doc.ContentHash, doc.SimHash, doc.SiteWeight, doc.DynamicWeight, doc.TrustScore, doc.SpamScore, doc.IsHot)
+		doc.FetchedAt, doc.ContentHash, doc.SimHash, doc.SiteWeight, doc.DynamicWeight, doc.TrustScore, doc.SpamScore, b2i(doc.IsHot))
 	if err != nil {
 		return err
 	}
 	id, _ := res.LastInsertId()
+	// PostgreSQL 没有 LAST_INSERT_ID / LastInsertId 语义（尤其是 ON CONFLICT 命中时），
+	// 按唯一键回查一次主键；MySQL 保持原路径，不多一次查询。
+	if id == 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM documents WHERE url_hash=? LIMIT 1`,
+			doc.URLHash).Scan(&id); err != nil {
+			return err
+		}
+	}
 	doc.ID = id
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM postings WHERE doc_id=?`, id); err != nil {
@@ -480,4 +488,13 @@ func itoa(i int64) string {
 		i /= 10
 	}
 	return string(b[p:])
+}
+
+// b2i 布尔转 0/1。PG 的 int2 列不接受 bool 参数（pgx 严格编码），
+// MySQL 虽然能隐式转换，但统一按整数传更省心。
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
