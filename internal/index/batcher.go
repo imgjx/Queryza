@@ -123,10 +123,10 @@ func (b *batcher) flush(reqs []*batchReq) {
 }
 
 type prepared struct {
-	doc  *store.Document
-	tf   map[string]int
+	doc   *store.Document
+	tf    map[string]int
 	terms []string
-	id   int64
+	id    int64
 }
 
 func (b *batcher) ix0() *Indexer { return b.ix }
@@ -167,14 +167,14 @@ func (ix *Indexer) indexBatch(ctx context.Context, reqs []*batchReq) error {
 	for _, p := range ps {
 		d := p.doc
 		res, err := tx.ExecContext(ctx, `INSERT INTO documents
-			(url,url_hash,domain,title,content,content_len,http_status,fetched_at,content_hash,simhash,
+			(url,url_hash,domain,title,content,content_kind,content_len,http_status,fetched_at,content_hash,simhash,
 			 site_weight,dynamic_weight,trust_score,spam_score,is_hot,index_status)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
 			ON DUPLICATE KEY UPDATE
-			 title=VALUES(title),content=VALUES(content),content_len=VALUES(content_len),
+			 title=VALUES(title),content=VALUES(content),content_kind=VALUES(content_kind),content_len=VALUES(content_len),
 			 http_status=VALUES(http_status),fetched_at=VALUES(fetched_at),content_hash=VALUES(content_hash),
 			 simhash=VALUES(simhash),site_weight=VALUES(site_weight),index_status=1,id=LAST_INSERT_ID(id)`,
-			d.URL, d.URLHash, d.Domain, d.Title, d.Content, d.ContentLen, d.HTTPStatus,
+			d.URL, d.URLHash, d.Domain, d.Title, d.Content, d.ContentKindOrDefault(), d.ContentLen, d.HTTPStatus,
 			d.FetchedAt, d.ContentHash, d.SimHash, d.SiteWeight, d.DynamicWeight, d.TrustScore, d.SpamScore, b2i(d.IsHot))
 		if err != nil {
 			return err

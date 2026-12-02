@@ -11,6 +11,16 @@ database:
   max_idle_conns: 16
   conn_max_lifetime_sec: 300
 
+# 缓存后端：默认进程内内存，不需要额外运维 Redis。
+# 多节点共享热缓存、或希望重启后热词不丢时，改成 engine: redis 并填 addr。
+cache:
+  engine: memory          # memory | redis
+  addr: "127.0.0.1:6379"  # 仅 engine=redis 时生效
+  password: ""
+  db: 0
+  pool_size: 64
+
+# 旧写法，仍兼容：cache.engine=redis 且 cache 段没填地址时沿用这里
 redis:
   addr: "127.0.0.1:6379"
   password: ""
@@ -26,6 +36,9 @@ cluster:
   master_addr: ""
   master_addrs: []
   advertise_addr: ""
+  # 本节点对外可直连的地址/域名，节点间备份用它作为推送目标。
+  # 留空回退 advertise_addr。与 master_addrs 构成双向：既知道主节点在哪，也让别人找得到自己。
+  peer_addr: ""
   weight: 1               # 节点权重＝它能承载多少内容，权重越高分到的域名分片越多
   heartbeat_sec: 10
   fanout_mode: all
@@ -61,16 +74,29 @@ crawler:
 
   # ── 合规相关（三项默认全部关闭，要开必须显式改成 true）────────────────
   # UA 覆盖：默认关闭，抓取一律用可识别、可追溯的 QueryzaBot 标识。
-  # 打开后才会轮询下面的 user_agents（伪装成普通浏览器属于使用者的主动决策与责任）。
+  # 打开后才会轮询下面的 user_agents；robots.txt 请求也用同一个 UA，
+  # 问规则的身份和用规则的身份保持一致，站点点名段落才对得上。
+  # 自定义 UA 里若没有 bot / spider / crawler 之类的字样，启动时告警提醒。
   ua_override: false
   user_agents: []
-  #   - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ..."
+  #   - "AWAONE-SearchBot/1.0.0 (+https://your-site/bot)"   # 建议附上联系地址
   # 代理池：默认关闭。即使配了 proxies / proxy_groups 也不会启用。
   proxy_enabled: false
-  # 只存摘要不存全文：入库只保留标题 + 正文前缀（默认 480 字），不落全文档。
-  # 省硬盘，同时避免复制传播整篇作品；检索仍按词项统计正常进行，原文请回源访问。
-  snippet_only: false
-  snippet_only_len: 480
+  # 正文入库策略（默认 auto）：
+  #   auto    站点在页面里用 <meta name="description"> / og:description 声明了摘要，
+  #           就原样存站点给的那段——站点自己发布、希望被引用的内容，最合规；
+  #           没有声明才降级存正文前缀（snippet_only_len 字），库里不放全文。
+  #   snippet 一律只存正文前缀，不落全文（最省硬盘）。
+  #   full    存全文。等于在你自己的服务器上复制整篇作品，必须同时把
+  #           full_text_ack 设为 true（表示已确认 TERMS.md 第 2、3 条），
+  #           否则会被拒绝并降级为 auto。
+  store_mode: auto
+  full_text_ack: false
+  snippet_only_len: 480      # auto / snippet 模式下保留的正文字数
+
+  # 瞬时待抓队列上限（pending 行数）。sitemap 一次能灌几十万条 URL，
+  # 到顶就暂停入队，消费掉自动恢复；0 用默认 200000。
+  queue_max_pending: 200000
 
   # 代理组：一组一池，proxy_group 指定用哪组；后台保存的 system_config.proxy_groups 会覆盖这里
   # （仅在 proxy_enabled: true 时生效）
@@ -84,8 +110,8 @@ crawler:
   #     - "http://1.1.1.1:8080"
   #   cn:
   #     - "http://3.3.3.3:3128"
+  # 注意：User-Agent 不在这里设置，写在这里也会被忽略（UA 一律由 ua_override / user_agents 决定）
   default_headers:
-    User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     Accept-Language: "zh-CN,zh;q=0.9,en;q=0.8"
   allow_domains:
@@ -169,3 +195,12 @@ limits:
   crawl_queue_max: 500000
   # 内存倒排索引的文档上限：2900 篇约占 150MB，超过则检索回落到 SQL
   max_mem_docs: 200000
+
+# 节点间数据备份：把一个节点的数据推给另一个节点（不是重新爬）。
+# 默认关闭——备份占带宽与磁盘，打开是使用者的决定；手动触发始终可用。
+backup:
+  auto: false
+  interval_sec: 3600      # 每轮间隔
+  target_node: ""         # 固定推给某个节点；空表示按副本分配自动选
+  domains: []             # 空表示本节点作为主副本的全部域名
+  max_docs: 50000         # 单次推送文档上限

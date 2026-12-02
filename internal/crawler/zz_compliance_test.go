@@ -77,24 +77,42 @@ func TestUADefaultIsIdentifiable(t *testing.T) {
 	}
 }
 
-// snippet_only 开启时只存前缀，关闭时原样存全文。
-func TestStorableContentSnippetOnly(t *testing.T) {
-	cfg := &config.Config{}
-	cfg.Crawler.SnippetOnly = true
-	cfg.Crawler.SnippetOnlyLen = 10
-	c := &Crawler{cfg: cfg}
+// 入库策略：auto 先问站点（meta 摘要），没有再裁前缀；snippet 直接用前缀；
+// full 必须带 full_text_ack 才生效，否则被降级。
+func TestStorableTextModes(t *testing.T) {
 	long := strings.Repeat("长", 50)
-	if got := c.storableContent(long); len([]rune(got)) != 10 {
-		t.Fatalf("应截到 10 字，实际 %d", len([]rune(got)))
+	page := &Page{Text: long, Summary: "站点给的摘要", SummaryFrom: "description"}
+
+	mk := func(mut func(*config.CrawlerConfig)) *Crawler {
+		cfg := &config.Config{}
+		cfg.Crawler.SnippetOnlyLen = 10
+		mut(&cfg.Crawler)
+		return &Crawler{cfg: cfg}
 	}
-	cfg.Crawler.SnippetOnly = false
-	if got := c.storableContent(long); got != long {
-		t.Fatalf("关闭时应保留全文")
+
+	// auto（默认）：有 meta 用 meta，原样，不截断
+	if got, kind := mk(func(*config.CrawlerConfig) {}).storableText(page); got != "站点给的摘要" || kind != "meta:description" {
+		t.Fatalf("auto+meta 应用站点摘要，实际 %q / %q", got, kind)
 	}
-	// 不足阈值时原样返回，不做截断
-	cfg.Crawler.SnippetOnly = true
-	short := "短文本"
-	if got := c.storableContent(short); got != short {
-		t.Fatalf("短文本不应被截断")
+	// auto：没有 meta 就降级裁前缀
+	bare := &Page{Text: long}
+	if got, kind := mk(func(*config.CrawlerConfig) {}).storableText(bare); len([]rune(got)) != 10 || kind != "snippet" {
+		t.Fatalf("auto 无 meta 应裁到 10 字，实际 %d / %q", len([]rune(got)), kind)
+	}
+	// snippet：即使有 meta 也只存前缀（使用者明确要求）
+	if got, kind := mk(func(c *config.CrawlerConfig) { c.StoreMode = "snippet" }).storableText(page); len([]rune(got)) != 10 || kind != "snippet" {
+		t.Fatalf("snippet 模式应忽略 meta，实际 %d / %q", len([]rune(got)), kind)
+	}
+	// full 但没确认：降级为 auto，不能静默存全文
+	if got, kind := mk(func(c *config.CrawlerConfig) { c.StoreMode = "full" }).storableText(page); kind == "full" {
+		t.Fatalf("未确认条款时不应存全文，实际 kind=%q text=%.10q", kind, got)
+	}
+	// full + 确认：存全文
+	if got, kind := mk(func(c *config.CrawlerConfig) { c.StoreMode = "full"; c.FullTextAck = true }).storableText(page); got != long || kind != "full" {
+		t.Fatalf("确认后应存全文，实际 kind=%q len=%d", kind, len([]rune(got)))
+	}
+	// 0.2.0 的旧开关仍兼容：snippet_only=true 就是 snippet 模式
+	if _, kind := mk(func(c *config.CrawlerConfig) { c.SnippetOnly = true }).storableText(page); kind != "snippet" {
+		t.Fatalf("旧 snippet_only 应映射到 snippet，实际 %q", kind)
 	}
 }

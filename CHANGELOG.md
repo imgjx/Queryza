@@ -2,6 +2,64 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-02
+
+本轮四块：**站点 meta 摘要优先 + 默认只存摘要**、**缓存默认改用进程内内存**、**节点间数据备份**、**合规口径与首次启动闸门**。
+
+### 站点声明优先，默认不存全文
+
+入库策略从「存不存全文」的二选一，改成按站点意愿分三档（`crawler.store_mode`）：
+
+- **`auto`（默认）**：页面里有 `<meta name="description">` / `og:description` / `twitter:description`，
+  就原样存站点自己发布的那段摘要；没有声明才降级存正文前缀（`snippet_only_len`，默认 480 字）。
+  站点主动公开、希望被引用的元数据，比我们截取正文更合规，也通常更像人写的摘要。
+- **`snippet`**：一律只存正文前缀，忽略 meta。
+- **`full`**：存全文，**必须同时 `full_text_ack: true`**。只写 `store_mode: full` 不给确认会被拒绝（API 返回 400），
+  而不是静默降级——静默降级会让人以为自己开了全文。
+
+`documents` 新增 `content_kind` 列记录实际存的是什么：`full` / `snippet` / `meta:description`，
+审计与排查不用再猜。倒排仍按整页分词建立（`postings` 只有 term/doc_id/tf，不含位置与原文），
+召回不受影响，但库里确实没有全文，读者只能看摘要并回源。
+
+### 缓存默认进程内
+
+- 新增 `cache.engine: memory | redis`，**默认 memory**。单机不再需要额外运维一个 Redis，
+  只为了一个 60 秒的查询缓存。
+- Redis 仍保留：多节点共享热缓存、跨重启保留热词时才需要。连不上时自动降级为内存并打警告，
+  而不是让整个服务起不来——缓存里的东西都能重算。
+- `store.Cache` 变成接口，内存实现与 Redis 实现同语义：TTL、计数、热词 zset、热门查询 LRU 淘汰、QPS 固定窗口。
+
+### 节点间数据备份
+
+- 新增 `backup_jobs` 表与 `internal/backup`：**节点把自己已有的数据推给副本节点**，不是让副本去重新爬。
+- `POST /internal/backup/import` 接收 gzip JSON Lines，HMAC 签名；**导入接口单独放开读写超时**，
+  否则一个域名几十万条倒排会被普通 API 的 15 秒读超时切断（实测报 `context canceled`）。
+- 幂等：接收方先回退旧倒排的词频再写入。同一域名推两次，`documents` / `postings` / `sum(terms.df)` 完全不变。
+- 只传文档与倒排，不传 ID（按 `url_hash` 重分配）与向量（跨模型搬运无意义，各节点自算）。
+- 新增 `cluster.peer_addr`（对外域名），与 `master_addrs` 构成双向；节点注册时上报它作为推送目标。
+- 新增 `backup.auto`（**默认 false**）、`interval_sec`、`target_node`、`domains`、`max_docs`；
+  后台 `GET/PUT/POST /api/v1/admin/backup` 看状态、改策略、立即执行。
+- 心跳响应新增 `peers`：节点表随心跳下发，接收方才能验证任意成员的签名；密钥查询支持库回退，新同步的节点无需重启。
+
+### 合规口径与首次启动
+
+- **首次初始化必须手动确认**：终端提示完整条款，要求**手打「我同意」**四个字；非交互环境用 `-accept-terms`。
+  确认记录写入 `system_config`（含条款版本），不同意直接退出。
+- **robots.txt 请求改用当前生效的 UA**：问规则的身份与用规则的身份必须是同一个，站点点名段落才对得上。
+- **自定义 UA 缺少机器人标识时启动告警**：UA 里没有 bot / spider / crawler 等字样，站点无法把请求对应到
+  robots 段落、也无法联系你。只提醒不阻断——怎么标识自己由使用者决定，后果也由使用者承担。
+- **已知限制改口径**：删掉「需要时可以打开 ua_override」这种事实上在教人绕过的写法，
+  改为「站点返回 403 就是明确的拒绝，记录并跳过该域名，不换 UA、不挂代理硬闯」。
+- 抓取队列新增**瞬时待抓上限** `queue_max_pending`（默认 200000，只统计 pending 行）：
+  sitemap 一次能灌几十万条 URL，到顶暂停入队，消费掉自动恢复，并打一条节流日志说明原因。
+  与原有的表总行数上限构成两道闸门。
+
+### 测试
+
+- 新增 `internal/store/zz_cache_test.go`：TTL 过期、热词 zset、热门查询淘汰、ZTrim、引擎归一化。
+- 新增 `internal/crawler/zz_meta_test.go`：meta 摘要优先级、`storableText` 三档策略、UA 可识别性告警。
+- `internal/config/zz_verify_test.go` 补 `StoreModeResolved` 与 `QueueCap`。
+
 ## [0.2.0] - 2026-12-01
 
 本轮五块：**双数据库引擎（MySQL / PostgreSQL）与 `db` 节点**、**Transformer 前向改为 C 链接**、**合规默认值收紧（robots 强制 / 代理与 UA 默认关闭 / snippet_only）**、**检索质量修复（位置权重、配置热更新）**、**免责声明与使用条款独立成文件**。

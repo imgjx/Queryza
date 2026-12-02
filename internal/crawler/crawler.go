@@ -39,7 +39,7 @@ type Ownership interface {
 type Crawler struct {
 	cfg      *config.Config
 	db       *store.DB
-	cache    *store.Cache
+	cache    store.Cache
 	nodeID   string
 	fetcher  *Fetcher
 	frontier *Frontier
@@ -96,7 +96,7 @@ type Crawler struct {
 	sm sitemapLast
 }
 
-func New(cfg *config.Config, db *store.DB, cache *store.Cache, nodeID string, proxies []string, indexer Indexer) *Crawler {
+func New(cfg *config.Config, db *store.DB, cache store.Cache, nodeID string, proxies []string, indexer Indexer) *Crawler {
 	c := &Crawler{
 		cfg:    cfg,
 		db:     db,
@@ -111,6 +111,8 @@ func New(cfg *config.Config, db *store.DB, cache *store.Cache, nodeID string, pr
 		discoveredPages: map[string]int{},
 	}
 	c.frontier.setSink(c.writer)
+	// 瞬时待抓上限：与「表总行数上限」两道闸门，前者防积压冲爆，后者防历史行无限涨
+	c.frontier.SetMaxPending(cfg.Crawler.QueueCap())
 	conc := cfg.Crawler.Concurrency
 	if conc <= 0 {
 		conc = 8
@@ -142,6 +144,9 @@ func (c *Crawler) Concurrency() int { return int(c.concLimit.Load()) }
 
 // SetProxies 运行时替换代理池（代理组切换后热生效）。
 func (c *Crawler) SetProxies(list []string) { c.fetcher.SetProxies(list) }
+
+// SetQueueCap 热更新瞬时待抓上限（<=0 用默认值）。
+func (c *Crawler) SetQueueCap(n int) { c.frontier.SetMaxPending(n) }
 
 // SetUA 热更新 UA 策略（enabled=false 时强制回到可识别的 QueryzaBot 标识）。
 func (c *Crawler) SetUA(enabled bool, pool []string) { c.fetcher.SetUA(enabled, pool) }
@@ -736,13 +741,16 @@ func (c *Crawler) process(ctx context.Context, t Task, idxCh chan<- indexJob) {
 		return
 	}
 
+	storedText, contentKind := c.storableText(page)
+
 	doc := &store.Document{
 		URL:           t.URL,
 		URLHash:       t.URLHash,
 		Domain:        t.Domain,
 		Shard:         t.Shard,
 		Title:         page.Title,
-		Content:       c.storableContent(page.Text),
+		Content:       storedText,
+		ContentKind:   contentKind,
 		ContentLen:    len(tokens),
 		HTTPStatus:    res.Status,
 		FetchedAt:     time.Now(),
@@ -782,14 +790,38 @@ func (c *Crawler) writeIndex(j indexJob) {
 	c.mu.Unlock()
 }
 
-// storableContent 决定正文怎么落库。
-// snippet_only 开启时只保留前 N 字（默认 480），不存全文：硬盘占用大幅下降，
-// 也避免把整篇作品复制传播，检索仍靠词项统计完成，读者只能从摘要判断相关性，
-// 需要全文就回源站点。关闭时原样存全文。
-func (c *Crawler) storableContent(text string) string {
-	if !c.cfg.Crawler.SnippetOnly {
-		return text
+// storableText 决定正文怎么落库，返回 (入库文本, 类型标签)。
+//
+// 默认 auto 的顺序是「先问站点、再自己裁」：
+//  1. 页面里声明了 meta 摘要（description / og:description…）→ 直接用站点给的那段。
+//     这是站点自己发布、希望被引用的内容，最合规，也通常比机器截取更像人写的摘要。
+//  2. 没声明 → 降级存正文前缀（默认 480 字），库里没有全文。
+//
+// store_mode: snippet 跳过第 1 步，一律裁前缀；store_mode: full 存全文，
+// 但必须先 full_text_ack: true（配置层已把它降级成 auto，这里拿到的不会是未确认的 full）。
+//
+// 注意：倒排仍按整页分词建立（postings 只有 term/doc_id/tf，不存原文），
+// 所以召回不受影响，但库里确实没有全文——读者只能看摘要并回源。
+func (c *Crawler) storableText(page *Page) (string, string) {
+	switch c.cfg.Crawler.StoreModeResolved() {
+	case "full":
+		return page.Text, "full"
+	case "snippet":
+		return c.snippetOf(page.Text), "snippet"
+	default:
+		if s := strings.TrimSpace(page.Summary); s != "" {
+			from := page.SummaryFrom
+			if from == "" {
+				from = "meta"
+			}
+			return s, "meta:" + from
+		}
+		return c.snippetOf(page.Text), "snippet"
 	}
+}
+
+// snippetOf 取正文前 N 字（默认 480）。
+func (c *Crawler) snippetOf(text string) string {
 	n := c.cfg.Crawler.SnippetOnlyLen
 	if n <= 0 {
 		n = 480
@@ -914,6 +946,11 @@ func (c *Crawler) Stats() map[string]interface{} {
 		"round":       c.round,
 		"round_done":  c.stat.fetched - c.roundStart, // 本轮已抓
 		"round_max":   c.maxPages.Load(),             // 每轮上限
+		// 队列水位：pending 是瞬时积压，queue_max 是闸门；到顶就不再入队
+		"queue_pending":     c.frontier.cachedPending(),
+		"queue_max_pending": c.frontier.MaxPending(),
+		// 入库策略：auto（meta 摘要优先）/ snippet / full（需确认条款）
+		"store_mode": c.cfg.Crawler.StoreModeResolved(),
 	}
 }
 

@@ -27,3 +27,38 @@ func TestRuntimeMergeKeepsOthers(t *testing.T) {
 		t.Fatalf("其他字段不应被改动，实际=%.2f", c.Search.TitleWeight)
 	}
 }
+
+// 正文入库策略的归一化：默认 auto；full 未确认则降级；旧 snippet_only 仍兼容。
+func TestStoreModeResolved(t *testing.T) {
+	cases := []struct {
+		in   CrawlerConfig
+		want string
+	}{
+		{CrawlerConfig{}, "auto"},
+		{CrawlerConfig{SnippetOnly: true}, "snippet"},
+		{CrawlerConfig{StoreMode: "auto"}, "auto"},
+		{CrawlerConfig{StoreMode: "SNIPPET"}, "snippet"},
+		{CrawlerConfig{StoreMode: "full"}, "auto"},                    // 没确认 → 降级
+		{CrawlerConfig{StoreMode: "full", FullTextAck: true}, "full"}, // 确认后才生效
+		{CrawlerConfig{StoreMode: "full", FullTextAck: false, SnippetOnly: true}, "auto"},
+		{CrawlerConfig{StoreMode: "乱写"}, "auto"},
+	}
+	for _, c := range cases {
+		if got := c.in.StoreModeResolved(); got != c.want {
+			t.Fatalf("%+v → %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}
+
+// 瞬时待抓上限：0 或负数取默认 200000，正数原样。
+func TestQueueCapDefault(t *testing.T) {
+	if got := (CrawlerConfig{}).QueueCap(); got != 200000 {
+		t.Fatalf("默认应为 200000，实际 %d", got)
+	}
+	if got := (CrawlerConfig{QueueMaxPending: -5}).QueueCap(); got != 200000 {
+		t.Fatalf("负数应回落到默认，实际 %d", got)
+	}
+	if got := (CrawlerConfig{QueueMaxPending: 5000}).QueueCap(); got != 5000 {
+		t.Fatalf("应保留 5000，实际 %d", got)
+	}
+}

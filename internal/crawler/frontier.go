@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -23,16 +24,25 @@ type Task struct {
 }
 
 type Frontier struct {
-	db      *store.DB
-	nodeID  string
-	max     int
-	domains []string // 本节点负责的域名，非空时只领取这些域名的任务
-	sink    *batchWriter
+	db     *store.DB
+	nodeID string
+	max    int // 队列表总行数上限（含已完成历史行），兜底防表无限膨胀
+	// maxPending 瞬时待抓上限：只算 status='pending' 的行。sitemap 一次能灌几十万条，
+	// 没有这个闸门，库和内存会被瞬间冲爆；到顶就暂停入队，消费掉自然恢复。
+	maxPending int
+	domains    []string // 本节点负责的域名，非空时只领取这些域名的任务
+	sink       *batchWriter
 
 	// 队列长度缓存：原来每次入队都 COUNT(*) 全表
-	cMu     sync.Mutex
-	cCount  int64
-	cAt     time.Time
+	cMu    sync.Mutex
+	cCount int64
+	cAt    time.Time
+	warnAt time.Time
+
+	// 待抓条数缓存（只算 pending），5 秒一刷
+	pMu    sync.Mutex
+	pCount int64
+	pAt    time.Time
 
 	// 新出现的域名：派发前统一做副本分配，避免「未分配 → 不在白名单 → 永不抓取」
 	dMu     sync.Mutex
@@ -77,7 +87,7 @@ func NewFrontier(db *store.DB, nodeID string, max int) *Frontier {
 	if max <= 0 {
 		max = 500000
 	}
-	return &Frontier{db: db, nodeID: nodeID, max: max}
+	return &Frontier{db: db, nodeID: nodeID, max: max, maxPending: 200000}
 }
 
 func (f *Frontier) setSink(w *batchWriter) { f.sink = w }
@@ -101,7 +111,11 @@ func (f *Frontier) Enqueue(ctx context.Context, tasks []Task) (int, error) {
 		return 0, nil
 	}
 	room := f.max - int(f.queueLen(ctx))
+	if p := f.maxPending - int(f.pendingLen(ctx)); p < room {
+		room = p
+	}
 	if room <= 0 {
+		f.warnFull()
 		return 0, nil
 	}
 	if room < len(tasks) {
@@ -164,6 +178,59 @@ func (f *Frontier) queueLen(ctx context.Context) int64 {
 	f.cCount, f.cAt = cnt, time.Now()
 	f.cMu.Unlock()
 	return cnt
+}
+
+// SetMaxPending 设置瞬时待抓上限（<=0 表示用默认 200000）。
+func (f *Frontier) SetMaxPending(n int) {
+	if n <= 0 {
+		n = 200000
+	}
+	f.maxPending = n
+}
+
+// cachedPending 只读缓存，不触发查询——给 Stats 用，避免每次查统计都打一次 COUNT。
+func (f *Frontier) cachedPending() int64 {
+	f.pMu.Lock()
+	defer f.pMu.Unlock()
+	return f.pCount
+}
+
+// Pending 当前待抓条数（走同一份缓存，不额外压库）。
+func (f *Frontier) Pending(ctx context.Context) int { return int(f.pendingLen(ctx)) }
+
+// MaxPending 瞬时待抓上限。
+func (f *Frontier) MaxPending() int { return f.maxPending }
+
+// pendingLen 只统计待抓行。和 queueLen 分开缓存：前者看「积压」，
+// 后者看表体积，两者涨落节奏不同，混在一起算会让闸门失灵。
+func (f *Frontier) pendingLen(ctx context.Context) int64 {
+	f.pMu.Lock()
+	if time.Since(f.pAt) < 5*time.Second {
+		n := f.pCount
+		f.pMu.Unlock()
+		return n
+	}
+	f.pMu.Unlock()
+
+	var cnt int64
+	f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM crawl_queue WHERE status='pending'`).Scan(&cnt)
+	f.pMu.Lock()
+	f.pCount, f.pAt = cnt, time.Now()
+	f.pMu.Unlock()
+	return cnt
+}
+
+// warnFull 队列顶到上限时提示一次（60 秒节流），否则使用者只会看到「抓取变慢了」。
+func (f *Frontier) warnFull() {
+	f.cMu.Lock()
+	last := f.warnAt
+	if time.Since(last) < time.Minute {
+		f.cMu.Unlock()
+		return
+	}
+	f.warnAt = time.Now()
+	f.cMu.Unlock()
+	log.Printf("[queue] 待抓队列已达上限 %d，暂停入队（消费后自动恢复）", f.maxPending)
 }
 
 // SetDomains 限定本节点可领取的域名；传 nil 表示不限制。

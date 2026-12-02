@@ -14,10 +14,10 @@ import (
 
 type Manager struct {
 	db    *store.DB
-	cache *store.Cache
+	cache store.Cache
 }
 
-func NewManager(db *store.DB, cache *store.Cache) *Manager {
+func NewManager(db *store.DB, cache store.Cache) *Manager {
 	return &Manager{db: db, cache: cache}
 }
 

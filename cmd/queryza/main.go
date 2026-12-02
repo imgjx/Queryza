@@ -14,6 +14,7 @@ import (
 
 	"queryza/internal/api"
 	"queryza/internal/auth"
+	"queryza/internal/backup"
 	"queryza/internal/cluster"
 	"queryza/internal/config"
 	"queryza/internal/crawler"
@@ -37,6 +38,7 @@ func main() {
 	token := flag.String("token", "", "加入令牌（首次加入集群）")
 	secret := flag.String("secret", "", "节点通信密钥")
 	replica := flag.Int("replica", 0, "每个域名的副本数（主节点）")
+	acceptTerms := flag.Bool("accept-terms", false, "首次初始化时确认合规协议（非交互环境必须显式指定）")
 	flag.Parse()
 
 	if *showVersion {
@@ -95,11 +97,27 @@ func main() {
 	} else if err := db.Migrate(); err != nil {
 		log.Fatalf("初始化数据库: %v", err)
 	}
-	cache, err := store.OpenRedis(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB, cfg.Redis.PoolSize)
-	if err != nil {
-		log.Printf("警告: Redis 不可用，将降级运行: %v", err)
-		cache = nil
+	// 合规闸门：首次初始化必须明确同意，否则不启动。
+	// 放在建表之后（确认记录写进 system_config），任何抓取/服务之前。
+	if err := ensureTermsConsent(db, *acceptTerms, cfg.Cluster.NodeID); err != nil {
+		log.Fatalf("合规确认: %v", err)
 	}
+	// 自定义 UA 缺少机器人标识时给一条警告：能抓，但站点认不出你是谁
+	if w := crawler.UAWarning(cfg.Crawler.UAOverride, uaPoolOf(cfg)); w != "" {
+		log.Printf("警告: %s", w)
+	}
+
+	// 缓存后端：默认进程内内存，配 cache.engine: redis 才连 Redis。
+	// Redis 连不上时降级到内存而不是直接退出——缓存里有数据都能重算，不该成为单点。
+	cEngine, cAddr, cPass, cDB, cPool := cfg.CacheEndpoint()
+	cache, err := store.OpenCache(store.CacheConfig{
+		Engine: cEngine, Addr: cAddr, Password: cPass, DB: cDB, PoolSize: cPool,
+	})
+	if err != nil {
+		log.Printf("警告: Redis 不可用，降级为内存缓存: %v", err)
+		cache, _ = store.OpenCache(store.CacheConfig{Engine: "memory"})
+	}
+	log.Printf("缓存后端: %s", cache.Kind())
 
 	if rc := db.GetConfig("runtime_config", ""); rc != "" {
 		cfg.ApplyRuntimeJSON(rc)
@@ -134,7 +152,7 @@ func main() {
 		return string(b)
 	}
 	master.Register(cluster.RegisterReq{
-		NodeID: cfg.Cluster.NodeID, Name: cfg.Cluster.NodeName, Addr: cfg.Cluster.AdvertiseAddr,
+		NodeID: cfg.Cluster.NodeID, Name: cfg.Cluster.NodeName, Addr: cfg.Cluster.PeerEndpoint(),
 		Role: cfg.Cluster.Role, Weight: cfg.Cluster.Weight, DocCount: 0, Config: selfCfg(), Version: version,
 	})
 	// 域名按主副本归属：只有主副本负责抓取与入库
@@ -142,6 +160,7 @@ func main() {
 
 	// 后台「节点管理」里设置的独立配置：启动时全量应用，运行时每 20 秒轮询热更
 	lastCfgFp, lastEmbFp := applyNodeOverride(db, cfg, cr, indexer, searcher)
+	var lastPeerFp string
 
 	ctx, stopContext := context.WithCancel(context.Background())
 	defer stopContext()
@@ -163,6 +182,21 @@ func main() {
 	adminAuth := auth.NewAdminAuth(adminUser, adminPass, 24)
 
 	srv := api.NewServer(cfg, db, cache, cr, indexer, searcher, master, keys, adminAuth, nil)
+
+	// 节点间数据备份：默认只在手动触发时执行，自动互备由 backup_policy 打开。
+	// 推送目标是别的节点（不是自己去爬），副本节点由此拿到可用数据。
+	bk := backup.New(db, cfg.Cluster.NodeID, cfg.Cluster.Secret, cfg.Cluster.PeerEndpoint())
+	srv.SetBackup(bk)
+	// 首次启动把配置文件里的策略落库，之后以后台保存的为准（配置改了也不会悄悄覆盖运行中的选择）
+	if db.GetConfig("backup_policy", "") == "" {
+		_ = bk.SavePolicy(backup.Policy{
+			Auto: cfg.Backup.Auto, IntervalSec: cfg.Backup.IntervalSec,
+			TargetNode: cfg.Backup.TargetNode, Domains: cfg.Backup.Domains, MaxDocs: cfg.Backup.MaxDocs,
+		})
+	}
+	log.Printf("数据备份: 自动互备=%v（目标=%q，间隔=%ds）",
+		bk.LoadPolicy().Auto, bk.LoadPolicy().TargetNode, bk.LoadPolicy().IntervalSec)
+	go bk.StartAuto(ctx)
 
 	// 子节点：先领取密钥，再按主地址表注册并保持心跳
 	if (cfg.Cluster.Role == "node" || cfg.Cluster.Role == "db") && len(cfg.Cluster.MasterAddrs) > 0 {
@@ -222,6 +256,7 @@ func main() {
 						log.Printf("心跳失败: %v", herr)
 					} else {
 						applyHeartbeatConfig(resp, cfg, cr, indexer, &lastEmbFp)
+						applyPeers(db, resp.Peers, &lastPeerFp)
 					}
 				}
 			}
@@ -372,6 +407,40 @@ func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr
 
 // applyHeartbeatConfig 应用主节点随心跳下发的节点配置。
 // 子节点不直接读主节点的数据库，所有独立配置都以心跳为准。
+// applyPeers 把主节点下发的节点表写入本地库。
+// 节点间备份是直连的：接收方要验证发送方签名，就必须知道对方的密钥；
+// 节点自己的库里没有别的节点记录，靠心跳同步补上。指纹没变就不重复写库。
+func applyPeers(db *store.DB, peers []cluster.Peer, lastFp *string) {
+	if len(peers) == 0 {
+		return
+	}
+	parts := make([]string, 0, len(peers))
+	for _, p := range peers {
+		parts = append(parts, p.NodeID+"|"+p.Addr+"|"+p.Role)
+	}
+	fp := strings.Join(parts, ",")
+	if fp == *lastFp {
+		return
+	}
+	*lastFp = fp
+	for _, p := range peers {
+		if p.NodeID == "" {
+			continue
+		}
+		_, err := db.Exec(`
+			INSERT INTO nodes(node_id,name,addr,role,status,weight,enabled,secret,is_self)
+			VALUES(?,?,?,?,'online',1,1,?,0)
+			ON DUPLICATE KEY UPDATE name=VALUES(name),addr=VALUES(addr),role=VALUES(role),
+			 secret=VALUES(secret),enabled=1`,
+			p.NodeID, p.Name, p.Addr, p.Role, p.Secret)
+		if err != nil {
+			log.Printf("同步节点表失败(%s): %v", p.NodeID, err)
+			return
+		}
+	}
+	log.Printf("已同步 %d 个节点的通信信息", len(peers))
+}
+
 func applyHeartbeatConfig(resp cluster.HeartbeatResp, cfg *config.Config, cr *crawler.Crawler,
 	ix *index.Indexer, lastEmb *string) {
 	var global config.EmbeddingConfig
@@ -516,6 +585,15 @@ func countOwned(db *store.DB, _ string) int64 {
 	var n int64
 	db.QueryRow(`SELECT COUNT(*) FROM documents`).Scan(&n)
 	return n
+}
+
+// uaPoolOf 汇总自定义 UA（与 crawler 内部同口径：列表 + 兼容的单值）。
+func uaPoolOf(cfg *config.Config) []string {
+	pool := append([]string{}, cfg.Crawler.UserAgents...)
+	if ua := strings.TrimSpace(cfg.Crawler.UserAgent); ua != "" {
+		pool = append(pool, ua)
+	}
+	return pool
 }
 
 func splitList(s string) []string {

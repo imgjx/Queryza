@@ -16,6 +16,7 @@ import (
 
 	"queryza/frontend"
 	"queryza/internal/auth"
+	"queryza/internal/backup"
 	"queryza/internal/cluster"
 	"queryza/internal/config"
 	"queryza/internal/crawler"
@@ -27,7 +28,7 @@ import (
 type Server struct {
 	cfg      *config.Config
 	db       *store.DB
-	cache    *store.Cache
+	cache    store.Cache
 	crawler  *crawler.Crawler
 	indexer  *index.Indexer
 	searcher *search.Searcher
@@ -35,6 +36,8 @@ type Server struct {
 	keys     *auth.Manager
 	admin    *auth.AdminAuth
 	agent    *cluster.Agent
+	// backup 节点间数据备份执行器（默认策略关闭，手动接口始终可用）
+	backup *backup.Runner
 
 	startAt time.Time
 
@@ -43,7 +46,7 @@ type Server struct {
 	crawlCtx    context.Context
 }
 
-func NewServer(cfg *config.Config, db *store.DB, cache *store.Cache, cw *crawler.Crawler,
+func NewServer(cfg *config.Config, db *store.DB, cache store.Cache, cw *crawler.Crawler,
 	ix *index.Indexer, sr *search.Searcher, master *cluster.Master,
 	keys *auth.Manager, admin *auth.AdminAuth, agent *cluster.Agent) *Server {
 	return &Server{
@@ -70,6 +73,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/internal/owned", s.handleInternalOwned)
 	// 建表语句由主节点生成、节点执行
 	mux.HandleFunc("/internal/ddl", s.handleDDL)
+	// 节点间数据备份：接收端
+	mux.HandleFunc("/internal/backup/import", s.handleBackupImport)
 
 	// 子节点与 db 节点只提供内部接口：不带管理界面，也不对外暴露检索 API
 	if s.cfg.Cluster.Role == "node" || s.cfg.Cluster.Role == "db" {
@@ -130,7 +135,17 @@ func (s *Server) requireInternal(w http.ResponseWriter, r *http.Request) (string
 	if !s.cfg.Cluster.RequireAuth {
 		return r.Header.Get(cluster.HdrNode), body, true
 	}
-	nodeID, err := cluster.VerifyRequest(r, body, func(id string) (string, error) {
+	nodeID, err := cluster.VerifyRequest(r, body, s.secretResolver())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return "", nil, false
+	}
+	return nodeID, body, true
+}
+
+// secretResolver 按节点 ID 查密钥：本节点、主节点、其他注册节点三种来源。
+func (s *Server) secretResolver() func(string) (string, error) {
+	return func(id string) (string, error) {
 		if id == s.cfg.Cluster.NodeID {
 			return s.cfg.Cluster.Secret, nil
 		}
@@ -138,13 +153,20 @@ func (s *Server) requireInternal(w http.ResponseWriter, r *http.Request) (string
 		if id == s.cfg.Cluster.MasterID && s.cfg.Cluster.MasterSecret != "" {
 			return s.cfg.Cluster.MasterSecret, nil
 		}
-		return s.master.NodeSecret(id)
-	})
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, err.Error())
-		return "", nil, false
+		sec, err := s.master.NodeSecret(id)
+		if err == nil {
+			return sec, nil
+		}
+		// 内存节点表在启动时加载，之后通过心跳同步的新节点不在里面，
+		// 回退查库一次，避免「刚同步过来的节点仍被判未注册」。
+		var dbSec string
+		var enabled int
+		e := s.db.QueryRow(`SELECT secret,enabled FROM nodes WHERE node_id=? LIMIT 1`, id).Scan(&dbSec, &enabled)
+		if e == nil && enabled == 1 && dbSec != "" {
+			return dbSec, nil
+		}
+		return "", err
 	}
-	return nodeID, body, true
 }
 
 func clientIP(r *http.Request) string {
@@ -326,6 +348,8 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "override": ov, "embedding_global": global,
 		"heartbeat_sec": s.cfg.Cluster.HeartbeatSec,
+		// 节点表随心跳下发：接收方要能验证任意节点发起的备份请求
+		"peers": s.master.PeerList(),
 	})
 }
 

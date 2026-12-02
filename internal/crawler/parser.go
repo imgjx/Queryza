@@ -22,6 +22,11 @@ type Page struct {
 	Kind string
 	// Rule 命中的清洗规则 ID，便于排查
 	Rule string
+	// Summary 站点自己在页面里声明的摘要（<meta name="description"> / og:description 等）。
+	// 这属于站点主动发布的元数据，入库时优先于我们抓取的正文——既合规，也更像人写的摘要。
+	Summary string
+	// SummaryFrom 摘要来源：description / og:description / twitter:description
+	SummaryFrom string
 	// NoIndex 页面通过 meta robots 声明 noindex，不应收录
 	NoIndex bool
 	// NoFollow 页面通过 meta robots 声明 nofollow，链接不应被跟随
@@ -75,11 +80,90 @@ func Parse(rawURL string, body []byte) *Page {
 	p.LinkDensity = nodeLinkDensity(doc, nil)
 	p.Kind = classify(doc, p)
 	p.NoIndex, p.NoFollow = metaRobots(doc)
+	p.Summary, p.SummaryFrom = metaSummary(doc)
 
 	if p.Title == "" {
 		p.Title = firstLine(p.Text, 60)
 	}
 	return p
+}
+
+// metaSummary 读站点自己声明的摘要。优先级：description > og:description > twitter:description，
+// 命中的第一个非空值即返回（同一份摘要站点可能同时给 name 与 property 两种写法）。
+// 这是「站点愿意公开的内容」，比我们截取正文更合规，也更短更准。
+func metaSummary(doc *html.Node) (text, from string) {
+	type cand struct{ name, from string }
+	want := []cand{
+		{"description", "description"},
+		{"og:description", "og:description"},
+		{"twitter:description", "twitter:description"},
+	}
+	got := map[string]string{}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && strings.EqualFold(n.Data, "meta") {
+			var name, prop, content string
+			for _, a := range n.Attr {
+				switch strings.ToLower(a.Key) {
+				case "name":
+					name = strings.ToLower(strings.TrimSpace(a.Val))
+				case "property":
+					prop = strings.ToLower(strings.TrimSpace(a.Val))
+				case "content":
+					content = strings.TrimSpace(a.Val)
+				}
+			}
+			if content == "" {
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					walk(c)
+				}
+				return
+			}
+			for _, k := range []string{name, prop} {
+				switch k {
+				case "description", "og:description", "twitter:description":
+					if _, ok := got[k]; !ok {
+						got[k] = content
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	for _, w := range want {
+		if v := collapseSpace(got[w.name]); v != "" {
+			rs := []rune(v)
+			if len(rs) > 1000 {
+				v = string(rs[:1000])
+			}
+			return v, w.from
+		}
+	}
+	return "", ""
+}
+
+// collapseSpace 把连续空白压成单空格，meta 里的换行缩进不该带进库里。
+func collapseSpace(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	sp := false
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\u3000' {
+			sp = true
+			continue
+		}
+		if sp && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		sp = false
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // metaRobots 读取 <meta name="robots|googlebot" content="..."> 的收录/跟链指令。

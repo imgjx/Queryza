@@ -14,16 +14,21 @@ import (
 
 // Config 为系统总配置；节点未覆盖的字段一律继承此处。
 type Config struct {
-	Server    ServerConfig            `yaml:"server"`
-	Database  DatabaseConfig          `yaml:"database"`
-	Redis     RedisConfig             `yaml:"redis"`
+	Server   ServerConfig   `yaml:"server"`
+	Database DatabaseConfig `yaml:"database"`
+	Redis    RedisConfig    `yaml:"redis"`
+	// Cache 缓存后端。默认 memory：单机不需要额外运维 Redis。
+	// 配 engine: redis 时才走 Redis，地址优先取 cache.addr，为空回退 redis 段。
+	Cache     CacheConfig             `yaml:"cache"`
 	Cluster   ClusterConfig           `yaml:"cluster"`
 	Crawler   CrawlerConfig           `yaml:"crawler"`
 	Search    SearchConfig            `yaml:"search"`
 	Embedding EmbeddingConfig         `yaml:"embedding"`
 	Limits    LimitsConfig            `yaml:"limits"`
 	Nodes     map[string]NodeOverride `yaml:"nodes"`
-	raw       map[string]interface{}
+	// Backup 节点间数据备份。默认关闭：备份占带宽与磁盘，打开是使用者的决定。
+	Backup BackupConfig `yaml:"backup"`
+	raw    map[string]interface{}
 	// embeddingBase 保存全局向量配置。节点选择「继承」时从这里恢复，
 	// 避免节点独立配置被反复覆盖后无法还原。
 	embeddingBase EmbeddingConfig
@@ -47,6 +52,30 @@ type DatabaseConfig struct {
 	ConnMaxLifetime int    `yaml:"conn_max_lifetime_sec"`
 }
 
+// BackupConfig 节点间数据备份策略（首次启动写入 system_config.backup_policy）。
+type BackupConfig struct {
+	// Auto 是否自动互备，默认 false
+	Auto bool `yaml:"auto"`
+	// IntervalSec 两轮之间的间隔秒数，默认 3600
+	IntervalSec int `yaml:"interval_sec"`
+	// TargetNode 固定推给某个节点；空表示按副本分配自动选
+	TargetNode string `yaml:"target_node"`
+	// Domains 为空表示本节点作为主副本的全部域名
+	Domains []string `yaml:"domains"`
+	// MaxDocs 单次推送文档上限，默认 50000
+	MaxDocs int `yaml:"max_docs"`
+}
+
+// CacheConfig 缓存后端选择。
+type CacheConfig struct {
+	// Engine memory（默认）| redis
+	Engine   string `yaml:"engine"`
+	Addr     string `yaml:"addr"`
+	Password string `yaml:"password"`
+	DB       int    `yaml:"db"`
+	PoolSize int    `yaml:"pool_size"`
+}
+
 type RedisConfig struct {
 	Addr     string `yaml:"addr"`
 	Password string `yaml:"password"`
@@ -62,9 +91,13 @@ type ClusterConfig struct {
 	// MasterAddrs 主节点地址表，按顺序尝试：CDN 入口 → 备用 CDN → 直连 IP
 	MasterAddrs   []string `yaml:"master_addrs"`
 	AdvertiseAddr string   `yaml:"advertise_addr"`
-	Weight        float64  `yaml:"weight"`
-	HeartbeatSec  int      `yaml:"heartbeat_sec"`
-	FanoutMode    string   `yaml:"fanout_mode"` // all | weighted
+	// PeerAddr 本节点对外可直连的地址/域名（如 https://node1.example.com:8080）。
+	// 节点间备份用它作为推送目标；为空时回退 advertise_addr。
+	// 与 master_addrs 构成双向：既要知道主节点在哪，也要让别的节点找得到自己。
+	PeerAddr     string  `yaml:"peer_addr"`
+	Weight       float64 `yaml:"weight"`
+	HeartbeatSec int     `yaml:"heartbeat_sec"`
+	FanoutMode   string  `yaml:"fanout_mode"` // all | weighted
 	// Secret 节点与主节点之间的通信密钥（HMAC-SHA256）；写入配置即固定，否则由主节点下发
 	Secret string `yaml:"secret"`
 	// ReplicaFactor 每个域名保存的副本数，1 表示单副本
@@ -116,12 +149,21 @@ type CrawlerConfig struct {
 	// ProxyGroups 代理组：一组一池，proxy_group 指定用哪一组；DB system_config.proxy_groups 可覆盖。
 	ProxyGroups map[string][]string `yaml:"proxy_groups"`
 
-	// SnippetOnly 只存摘要不存全文：入库只保留标题 + 正文前缀，不落全文档。
-	// 最省硬盘，也是规避「向公众传播作品」争议最直接的一招——检索仍基于词项统计，
-	// 但拿不到原文，只能定位到来源链接。默认关闭（存全文）。
+	// StoreMode 正文入库策略（0.2.1 起取代 snippet_only，成为主开关）：
+	//   auto    （默认）站点在页面里用 meta 声明了摘要就存站点给的，没有才降级存正文前缀
+	//   snippet 一律只存标题 + 正文前缀，不落全文档
+	//   full    存全文；必须同时 full_text_ack: true 才生效，否则自动降级为 auto
+	StoreMode string `yaml:"store_mode"`
+	// FullTextAck 全文模式的合规确认：只有它为 true 时 store_mode: full 才被接受。
+	// 存全文等于在你的服务器上复制整篇作品，需要使用者明确点头，不能靠默认值蒙过去。
+	FullTextAck bool `yaml:"full_text_ack"`
+	// SnippetOnly 0.2.0 的旧开关，保留兼容：store_mode 为空时它决定是 snippet 还是 auto。
 	SnippetOnly bool `yaml:"snippet_only"`
-	// SnippetOnlyLen 只存摘要模式保留的正文字数（默认 480）。
+	// SnippetOnlyLen 摘要模式下保留的正文字数（默认 480）。
 	SnippetOnlyLen int `yaml:"snippet_only_len"`
+	// QueueMaxPending 瞬时待抓队列上限（pending 行数）。sitemap 一次能灌几十万条，
+	// 不设上限就会把库和内存顶爆；超出后暂停入队，等消费掉再继续。0 取默认 200000。
+	QueueMaxPending int `yaml:"queue_max_pending"`
 
 	AllowDomains []string `yaml:"allow_domains"`
 	BlockDomains []string `yaml:"block_domains"`
@@ -256,6 +298,10 @@ func defaults() *Config {
 			MaxOpenConns: 64, MaxIdleConns: 16, ConnMaxLifetime: 300,
 		},
 		Redis: RedisConfig{Addr: "127.0.0.1:6379", DB: 0, PoolSize: 64},
+		// 默认内存缓存：少一个必须运维的组件，单机开箱即用
+		Cache: CacheConfig{Engine: "memory"},
+		// 备份默认关闭，需要时在后台或配置里打开
+		Backup: BackupConfig{Auto: false, IntervalSec: 3600, MaxDocs: 50000},
 		Cluster: ClusterConfig{
 			Role: "standalone", NodeID: "node-local", NodeName: "本地节点", Weight: 1, HeartbeatSec: 10,
 			FanoutMode: "all", ReplicaFactor: 1, RequireAuth: true, IdentityFile: "data/node_identity.json",
@@ -266,6 +312,8 @@ func defaults() *Config {
 			Concurrency: 8, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
 			// 合规默认：不伪装 UA、不走代理、存全文；前两项必须使用者显式开启。
 			UAOverride: false, ProxyEnabled: false, SnippetOnly: false, SnippetOnlyLen: 480,
+			// 合规默认：站点 meta 摘要优先，没有才存正文前缀；要存全文必须显式确认。
+			StoreMode: "auto", FullTextAck: false, QueueMaxPending: 200000,
 			AutoStart: true, DiscoverMaxPagesPerDomain: 50,
 			Sitemap: true, SitemapMaxURLs: 3000, SitemapMaxFiles: 20, SitemapMaxDomains: 200,
 			// 默认头里不再放浏览器 UA：UA 由抓取器统一注入可识别标识，
@@ -304,6 +352,40 @@ func Load(path string) (*Config, error) {
 	}
 	c.normalize()
 	return c, nil
+}
+
+// CacheEndpoint 返回实际生效的缓存后端参数：cache 段没填地址时沿用旧 redis 段，
+// 保证只改引擎名也能平滑切换。
+// PeerEndpoint 返回节点间通信使用的对外地址：优先 peer_addr，其次 advertise_addr。
+func (cc ClusterConfig) PeerEndpoint() string {
+	if a := strings.TrimSpace(cc.PeerAddr); a != "" {
+		return a
+	}
+	return strings.TrimSpace(cc.AdvertiseAddr)
+}
+
+func (c *Config) CacheEndpoint() (engine, addr, pass string, db, pool int) {
+	engine = strings.ToLower(strings.TrimSpace(c.Cache.Engine))
+	if engine == "" {
+		engine = "memory"
+	}
+	addr, pass, db, pool = c.Cache.Addr, c.Cache.Password, c.Cache.DB, c.Cache.PoolSize
+	if addr == "" {
+		addr = c.Redis.Addr
+	}
+	if pass == "" {
+		pass = c.Redis.Password
+	}
+	if db == 0 {
+		db = c.Redis.DB
+	}
+	if pool == 0 {
+		pool = c.Redis.PoolSize
+	}
+	if pool == 0 {
+		pool = 64
+	}
+	return
 }
 
 func (c *Config) normalize() {
@@ -528,6 +610,10 @@ type RuntimeConfig struct {
 	UserAgents     []string `json:"user_agents,omitempty"`
 	SnippetOnly    *bool    `json:"snippet_only,omitempty"`
 	SnippetOnlyLen *int     `json:"snippet_only_len,omitempty"`
+	// 0.2.1 的正文策略三件套
+	StoreMode       *string `json:"store_mode,omitempty"`
+	FullTextAck     *bool   `json:"full_text_ack,omitempty"`
+	QueueMaxPending *int    `json:"queue_max_pending,omitempty"`
 }
 
 func (c *Config) ApplyRuntimeJSON(s string) error {
@@ -593,7 +679,48 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if rc.SnippetOnlyLen != nil && *rc.SnippetOnlyLen > 0 {
 		c.Crawler.SnippetOnlyLen = *rc.SnippetOnlyLen
 	}
+	if rc.StoreMode != nil {
+		c.Crawler.StoreMode = *rc.StoreMode
+	}
+	if rc.FullTextAck != nil {
+		c.Crawler.FullTextAck = *rc.FullTextAck
+	}
+	if rc.QueueMaxPending != nil && *rc.QueueMaxPending >= 0 {
+		c.Crawler.QueueMaxPending = *rc.QueueMaxPending
+	}
 	return nil
+}
+
+// StoreModeResolved 归一化正文入库策略，并处理两种「说了但没答应」的情况：
+//   - store_mode 为空：兼容 0.2.0 的 snippet_only（true → snippet，false → auto）
+//   - store_mode: full 但 full_text_ack 不为 true：强制降级为 auto，不静默存全文
+func (cc CrawlerConfig) StoreModeResolved() string {
+	m := strings.ToLower(strings.TrimSpace(cc.StoreMode))
+	if m == "" {
+		if cc.SnippetOnly {
+			return "snippet"
+		}
+		return "auto"
+	}
+	switch m {
+	case "auto", "snippet":
+		return m
+	case "full":
+		if cc.FullTextAck {
+			return "full"
+		}
+		return "auto"
+	default:
+		return "auto"
+	}
+}
+
+// QueueCap 瞬时待抓队列上限，0 视为默认 200000。
+func (cc CrawlerConfig) QueueCap() int {
+	if cc.QueueMaxPending <= 0 {
+		return 200000
+	}
+	return cc.QueueMaxPending
 }
 
 // mergeJSONFields 把 src 中「请求里确实出现过的字段」写回 dst，未出现的保留原值。

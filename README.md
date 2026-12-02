@@ -1,8 +1,8 @@
 # Queryza
 
-A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels** (cgo, statically linked `libqzalgo.a`), **MySQL or PostgreSQL** + Redis for storage, Vue 3 for the admin console.
+A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels** (cgo, statically linked `libqzalgo.a`), **MySQL or PostgreSQL** for storage, an **in-process cache by default** with Redis optional, Vue 3 for the admin console.
 
-Current version **v0.2.0**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+Current version **v0.2.1**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
 > ⚠️ **Read before use**: [DISCLAIMER.md](DISCLAIMER.md) and [TERMS.md](TERMS.md) are part of this project's license. This project **ships no crawled data and operates no public instance**. What you crawl, how much you crawl, and what you do with it is entirely your responsibility.
 
@@ -71,7 +71,7 @@ These defaults are **deliberately tight**: evasion is a decision the operator ha
              └───┬────┘    └───┬────┘    └───┬────┘
                  └─────────────┼─────────────┘
                         MySQL / PostgreSQL (documents / inverted / metadata / shard ownership)
-                        Redis (hot data / query cache / QPS / quota)
+                        cache: in-process memory (default) / Redis (optional)
 
 domain → node is many-to-many: a domain can live on N nodes (replica_factor),
 but search only asks the primary replica. Replicas stay idle and take over on failure.
@@ -84,7 +84,7 @@ roles: master (scheduling + DDL) · node (crawl / index / rank) · db (hosts a d
 - **Domain replicas**: every domain is assigned `replica_factor` nodes (default 1). One of them is the **primary replica** and owns crawling and indexing; search only queries the primary so the same document is never returned twice.
 - **Failover**: when the primary is offline the master transparently queries a replica holding the same domain; after a heartbeat timeout the replica is promoted.
 - **Rebalancing**: when a node joins, part of the primary load moves from the busiest node to the idlest one, and the replica count is topped up.
-- **Hot / cold split**: cold data in MySQL or PostgreSQL; Redis holds only temporary data — trending terms, short-lived query results and a **hot-query cache** (results of queries searched ≥3 times in a day are passively promoted into a keep-alive cache, LRU-evicted past `limits.max_hot_cache`, configurable per node). Redis is never a database substitute; the full corpus lives in the database only.
+- **Hot / cold split**: cold data lives in the database; the cache holds only temporary data — trending terms, short-lived query results and a **hot-query cache** (results of queries searched ≥3 times in a day are passively promoted into a keep-alive cache, LRU-evicted past `limits.max_hot_cache`, configurable per node). The cache is never a database substitute; the full corpus lives in the database only. The default implementation is in-process memory, so a single node needs no Redis at all; switch to `cache.engine: redis` only when several nodes should share a hot cache.
 - **Resident crawler**: crawling starts on boot and never stops (`crawler.auto_start`, on by default). When the frontier runs dry the crawler re-seeds, re-scans sitemaps (every 10 min) and starts a new round; `max_pages_per_run` is a per-round cap with a 30 s cooldown between rounds.
 - **Node authentication**: all `/internal/*` calls between nodes use HMAC-SHA256 with one key per node; unregistered or disabled nodes get 403.
 - **Single scheduler**: the master handles registration, heartbeats, shard assignment and search fan-out. Without it the cluster cannot schedule (by design; active/standby is future work).
@@ -207,7 +207,8 @@ The scan runs when a crawl starts (`crawler.sitemap: true`) and is re-run automa
 ```
 cmd/queryza/          entry point (role, flags, dependency wiring)
 internal/config/      config loading + node overrides + runtime hot reload
-internal/store/       logical schema (single source) + per-engine DDL, SQL dialect rewrite, connections, Redis wrapper
+internal/store/       logical schema (single source) + per-engine DDL, SQL dialect rewrite, connections, cache (memory/Redis)
+internal/backup/      inter-node data backup: export/import, policy and scheduling
 internal/algo/        cgo bindings for the C++ algorithms
 internal/embedding/   model catalog, hub download, tokenizer, weights, inference, provider manager
 internal/crawler/     fetcher (headers / proxy groups / robots), HTML parsing, frontier, main loop
@@ -228,7 +229,7 @@ configs/config.pgsql.yaml  PostgreSQL example
 - Go 1.21+
 - **g++ (C++17)** — the transformer forward kernels are C++ (`algo/qztfm.cpp`), statically linked into `algo/libqzalgo.a` through **cgo** and then into the binary. A build machine needs g++; the resulting binary has no C++ shared-library dependency.
 - Storage: **MySQL 8 / MariaDB 10.5+** or **PostgreSQL 13+** (`database.engine: mysql | pgsql`)
-- Redis
+- Redis (**optional** — only needed with `cache.engine: redis`)
 - For `provider: local`: no extra runtime — the inference kernel is linked into the binary. Roughly 200 MB of disk per model.
 
 ## Install (prebuilt package)
@@ -236,10 +237,10 @@ configs/config.pgsql.yaml  PostgreSQL example
 Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.2.0-linux-amd64.tar.gz
-cd queryza-0.2.0-linux-amd64
+tar -xzf queryza-0.2.1-linux-amd64.tar.gz
+cd queryza-0.2.1-linux-amd64
 
-# prepare dependencies: MySQL/MariaDB + Redis
+# prepare dependencies: MySQL/MariaDB (or PostgreSQL); Redis only when cache.engine=redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
   CREATE USER 'queryza'@'localhost' IDENTIFIED BY 'queryza';
   GRANT ALL ON queryza.* TO 'queryza'@'localhost';"
@@ -277,6 +278,20 @@ make dist          # produces dist/queryza-<version>-linux-amd64.tar.gz
 On startup the terminal prints the random admin path and the login account (default `admin / admin123`, override with `QZ_ADMIN_USER` / `QZ_ADMIN_PASS`).
 
 ## Usage
+
+### 0. First start: explicit consent required
+
+The first launch prints the full terms and waits for you to **type the word "我同意" (I agree)** and press Enter:
+
+```
+ Terms version v2026-12-01. If you accept all of the above, type 我同意 and press Enter:
+>
+```
+
+- Anything else, including an empty line, exits the program without recording consent.
+- Once recorded in `system_config` (with the terms version), later starts do not ask again.
+- Non-interactive environments (systemd / Docker / CI) use `-accept-terms`; that is an explicit CLI choice, not a default.
+- If the terms version changes, the prompt returns.
 
 ### 1. Admin console
 
@@ -473,12 +488,69 @@ curl -X POST http://127.0.0.1:8080/api/v1/admin/databases \
 
 **The owner is also the node that runs the algorithms**: shard assignment narrows its candidates to that node (`availableNodes` → `DatabaseOwner`), so DDL, indexing and ranking all land on it. `algo: false` means the node only stores data and takes no computation. After an ownership change, shards are re-pointed on the next sync.
 
+## Inter-node data backup
+
+Backup means **node A pushes data it already has to node B**. It is not re-crawling: crawling only happens on a domain's primary replica, and a replica receives a usable copy through this channel, so it can take over when the primary goes away without hoping the site will serve everything again.
+
+### Two directions
+
+Every node needs to know where the master is (`master_addrs`) and needs to be reachable by the others (`peer_addr`):
+
+```yaml
+cluster:
+  master_addrs: ["https://master.example.com"]
+  advertise_addr: "http://10.0.0.2:8080"   # cluster-internal address
+  peer_addr: "https://node2.example.com"   # public address, backup pushes here
+```
+
+When `peer_addr` is empty it falls back to `advertise_addr`. This is the address reported at registration, so replicas can find their push target in the `nodes` table.
+
+### Off by default, manual runs always available
+
+```yaml
+backup:
+  auto: false              # default off; enable to replicate on a schedule
+  interval_sec: 3600
+  target_node: ""          # empty: pick replicas from domain_replicas
+  domains: []              # empty: every domain this node is primary for
+  max_docs: 50000          # per-run document cap
+```
+
+The console's backup page can trigger a run at any time, regardless of the auto switch:
+
+```bash
+curl -X POST http://master:8080/api/v1/admin/backup \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"domains":["www.example.com"],"dst_node":"node-2"}'
+
+curl http://master:8080/api/v1/admin/backup -H "Authorization: Bearer $TOKEN"
+```
+
+### What travels, what does not
+
+- **Sent**: documents (title, body, weights, fetch time), `postings`, `terms`.
+- **Not sent**: document IDs (the receiver assigns them by `url_hash`) and embeddings (nodes may run different models; copying vectors across models is meaningless — each node recomputes with its own).
+
+Transport is `POST /internal/backup/import`, gzip-compressed JSON Lines, HMAC-signed. Read/write deadlines are lifted on this endpoint only — a domain with hundreds of thousands of postings will not fit in a normal API's 15-second read timeout.
+
+### Idempotent
+
+Pushing the same domain again does not inflate anything: the receiver first rolls back the old postings' term frequencies (`df-1`), deletes the rows, then writes the new set. Measured on the same domain pushed twice, `documents`, `postings` and `sum(terms.df)` were byte-for-byte unchanged.
+
+### Replication is not crawling
+
+A replica never crawls; it only receives from the primary. That keeps "more replicas" from turning into "more crawling", and it leaves the site seeing exactly one well-behaved client.
+
 ## Configuration highlights
 
 | Key | Meaning |
 |---|---|
 | `server.admin_path_random` | generate a random admin path on startup |
 | `database.engine` | `mysql` or `pgsql` — selects the dialect and DDL; a db node declares what it hosts with it |
+| `cache.engine` | `memory` (default, in-process) or `redis`; if Redis is unreachable the service falls back to memory instead of exiting |
+| `cluster.peer_addr` | address/domain this node can be reached at; used as the push target for inter-node backup. Falls back to `advertise_addr` |
+| `backup.auto` | **default false**. When on, replicates on `interval_sec`; manual runs always work |
+| `backup.target_node` / `domains` / `max_docs` | fixed target node / domain subset / per-run document cap (default 50000) |
 | `crawler.mode` | `targeted` crawls seed sites only, no domain discovery; `full` spreads across the web |
 | `crawler.default_headers` | global default request headers; `nodes.<id>.headers` overrides per node. The UA is not set here |
 | `crawler.ua_override` | **default false**. Only when enabled is the `user_agents` pool rotated; otherwise `QueryzaBot/0.2` is always used |
@@ -544,12 +616,12 @@ Fields that are not set inherit the global configuration.
 ## Known limitations
 
 - **PostgreSQL support scope**: schema creation, document writes, the inverted index, queue leases and search all run on both engines (`go test -tags pgintegration` verifies it). `information_schema` incremental migration and column top-up remain MySQL-only; migrating an existing MySQL corpus to PG means re-crawling or exporting the data yourself.
-- **The identifiable default UA is refused by some sites**: a number of sites answer 403 to any non-browser UA, the inherent cost of not disguising. `ua_override: true` exists if you need it, but check legality and the site's terms first.
+- **When a site says no, stop**: some sites answer 403 to any non-browser UA, or block datacenter IP ranges outright. That is the site's decision, and the crawler records it and skips the domain — it does not swap UAs or route through proxies to force its way in. If you need a site's content, ask the site for permission.
 - The vector index is in-memory and capped (100 k vectors by default, plus a 768 MB budget); beyond that only the newest documents are indexed and the stats flag it as truncated.
 - HNSW is approximate: recall is ~99 % at `ef=96` on built-in models, not exact.
 - The scheduler is a single point with no automatic failover.
 - The inverted index lives in the database (MySQL or PostgreSQL); at large scale move it to dedicated index files or a column store.
-- Some sites (e.g. 52pojie) sit behind Cloudflare and return 403 with default headers — configure cookies or a proxy.
+- Some sites (e.g. 52pojie) sit behind Cloudflare and return 403 with default headers; that is treated as a refusal and the domain is skipped, not bypassed.
 - Chinese tokenization is bigram-based with no dictionary or POS tags. Good for general recall; swap in a dictionary tokenizer for specialised domains.
 - Local inference is CPU-only and runs on the node that owns the documents, so each such node downloads its own copy of the model.
 

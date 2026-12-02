@@ -3,13 +3,16 @@ package store
 import "time"
 
 type Document struct {
-	ID            int64     `json:"id"`
-	URL           string    `json:"url"`
-	URLHash       string    `json:"url_hash"`
-	Domain        string    `json:"domain"`
-	Shard         int       `json:"shard"`
-	Title         string    `json:"title"`
-	Content       string    `json:"content"`
+	ID      int64  `json:"id"`
+	URL     string `json:"url"`
+	URLHash string `json:"url_hash"`
+	Domain  string `json:"domain"`
+	Shard   int    `json:"shard"`
+	Title   string `json:"title"`
+	Content string `json:"content"`
+	// ContentKind 说明 Content 里到底是什么：full 全文 / snippet 正文前缀 /
+	// meta:description 站点自己声明的摘要。入库策略可审计，不再靠猜。
+	ContentKind   string    `json:"content_kind"`
 	ContentLen    int       `json:"content_len"`
 	HTTPStatus    int       `json:"http_status"`
 	FetchedAt     time.Time `json:"fetched_at"`
@@ -138,4 +141,12 @@ type SearchHit struct {
 	SiteWeight float64 `json:"site_weight"`
 	FetchedAt  string  `json:"fetched_at"`
 	Source     string  `json:"source"` // keyword|vector|hybrid
+}
+
+// ContentKindOrDefault 未设置时按 full 处理（老调用方与历史数据都是全文）。
+func (d *Document) ContentKindOrDefault() string {
+	if d.ContentKind == "" {
+		return "full"
+	}
+	return d.ContentKind
 }

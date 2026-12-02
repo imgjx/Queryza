@@ -7,6 +7,9 @@ algo/*.o
 algo/*.a
 algo/*.so
 
+# 本机部署配置（含本地路径/端口等个人设置）
+configs/config.local.yaml
+
 # 运行日志
 *.log
 

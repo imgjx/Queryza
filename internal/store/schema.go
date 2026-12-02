@@ -52,7 +52,9 @@ type tblDef struct {
 func c(name string, k colKind, size int, def string) col {
 	return col{Name: name, Kind: k, Size: size, Def: def}
 }
-func cn(name string, k colKind, size int) col { return col{Name: name, Kind: k, Size: size, Null: true} }
+func cn(name string, k colKind, size int) col {
+	return col{Name: name, Kind: k, Size: size, Null: true}
+}
 
 func (t *tblDef) typeOf(cfg col, pg bool) string {
 	switch cfg.Kind {
@@ -195,6 +197,9 @@ var tables = []tblDef{
 			c("shard", kInt, 0, "0"),
 			c("title", kVarchar, 512, "''"),
 			cn("content", kText, 0),
+			// content_kind 说明 content 里到底是什么：full 全文 / snippet 正文前缀 /
+			// meta:description 站点自己声明的摘要。审计与排查用，也便于按策略统计。
+			c("content_kind", kVarchar, 32, "'full'"),
 			c("content_len", kInt, 0, "0"),
 			c("http_status", kInt, 0, "0"),
 			c("fetched_at", kDateTime, 0, ""),
@@ -450,11 +455,33 @@ var tables = []tblDef{
 			c("dsn_masked", kVarchar, 255, "''"),
 			c("created_at", kDateTime, 0, "CURRENT_TIMESTAMP"),
 		},
-		PK:  []string{"id"},
+		PK: []string{"id"},
 		Idx: []idxDef{
 			{Name: "uk_db_name", Cols: []string{"name"}, Unique: true},
 			{Name: "idx_db_owner", Cols: []string{"owner_node_id"}},
 		},
+	},
+	{
+		// 节点间数据备份任务：源节点把自己的数据推给副本节点，记一笔便于追查。
+		// 默认不自动执行（策略在 system_config.backup_policy，auto 默认 false）。
+		Name: "backup_jobs",
+		Cols: []col{
+			{Name: "id", Kind: kBigInt, Auto: true},
+			c("src_node", kVarchar, 64, ""),
+			c("dst_node", kVarchar, 64, "''"),
+			c("domain", kVarchar, 255, "''"),
+			c("trigger_type", kVarchar, 16, "'manual'"),
+			c("status", kVarchar, 16, "'pending'"),
+			c("docs", kBigInt, 0, "0"),
+			c("postings", kBigInt, 0, "0"),
+			c("bytes", kBigInt, 0, "0"),
+			cn("err", kText, 0),
+			cn("started_at", kDateTime, 0),
+			cn("finished_at", kDateTime, 0),
+			c("created_at", kDateTime, 0, "CURRENT_TIMESTAMP"),
+		},
+		PK:  []string{"id"},
+		Idx: []idxDef{{Name: "idx_backup_src", Cols: []string{"src_node", "created_at"}}},
 	},
 }
 

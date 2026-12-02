@@ -108,6 +108,42 @@ func (f *Fetcher) pickUA() string {
 	return defaultUA
 }
 
+// botTokens 判断 UA 能不能被站点认出来是机器人。UA 里连一个这样的词都没有，
+// 站点就无法把请求对应到自己的 robots 段落，也无法联系你——所以给一条明确警告。
+var botTokens = []string{"bot", "spider", "crawler", "crawl", "slurp", "archiver", "search", "scanner"}
+
+// LooksLikeBot UA 是否包含可识别的机器人标识。
+func LooksLikeBot(ua string) bool {
+	l := strings.ToLower(ua)
+	for _, t := range botTokens {
+		if strings.Contains(l, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// UAWarning 自定义 UA 的可识别性检查，返回空串表示没问题。
+// 只提醒、不阻断：怎么标识自己由使用者决定，但后果也由使用者承担。
+func UAWarning(enabled bool, pool []string) string {
+	if !enabled || len(pool) == 0 {
+		return ""
+	}
+	var bad []string
+	for _, ua := range pool {
+		if !LooksLikeBot(ua) {
+			bad = append(bad, ua)
+		}
+	}
+	if len(bad) == 0 {
+		return ""
+	}
+	return "自定义 UA 中缺少可识别的机器人标识（bot / spider / crawler 等）：" +
+		strings.Join(bad, " | ") +
+		"。站点无法把这类请求对应到自己的 robots 段落，也无法联系你；" +
+		"建议写成 \"YourBot/1.0 (+https://your-site/bot)\" 这种可追溯形式。"
+}
+
 func (f *Fetcher) transport(proxy string) *http.Transport {
 	t := &http.Transport{
 		MaxIdleConns:        100,
@@ -308,7 +344,9 @@ func (f *Fetcher) loadRobots(ctx context.Context, scheme, host string) ([]robots
 	if err != nil {
 		return nil, 0
 	}
-	req.Header.Set("User-Agent", defaultUA)
+	// robots.txt 也用当前生效的 UA：站点的规则是按「谁在抓」给的，
+	// 问规则的人和使用规则的人必须是同一个身份，否则点名段落会对不上。
+	req.Header.Set("User-Agent", f.pickUA())
 	resp, err := f.client("").Do(req)
 	if err != nil {
 		return nil, 0

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/redis/go-redis/v9"
 
 	"queryza/internal/config"
 	"queryza/internal/store"
@@ -20,7 +19,7 @@ import (
 
 type Indexer struct {
 	db       *store.DB
-	cache    *store.Cache
+	cache    store.Cache
 	limits   config.LimitsConfig
 	embedder *Embedder
 	// writeMu 串行化单篇回落写入：单篇文档会锁上千个 term 行，
@@ -55,7 +54,7 @@ func (ix *Indexer) SetVectorIndex(v *VecIndex) { ix.vec = v }
 // Vec 返回向量索引。
 func (ix *Indexer) Vec() *VecIndex { return ix.vec }
 
-func NewIndexer(db *store.DB, cache *store.Cache, limits config.LimitsConfig, embedder *Embedder) *Indexer {
+func NewIndexer(db *store.DB, cache store.Cache, limits config.LimitsConfig, embedder *Embedder) *Indexer {
 	ix := &Indexer{db: db, cache: cache, limits: limits, embedder: embedder}
 	ix.batch = newBatcher(ix)
 	ix.embedQ = make(chan embedJob, 8192)
@@ -140,14 +139,14 @@ func (ix *Indexer) indexOnce(ctx context.Context, doc *store.Document, tokens []
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `INSERT INTO documents
-		(url,url_hash,domain,shard,title,content,content_len,http_status,fetched_at,content_hash,simhash,
+		(url,url_hash,domain,shard,title,content,content_kind,content_len,http_status,fetched_at,content_hash,simhash,
 		 site_weight,dynamic_weight,trust_score,spam_score,is_hot,index_status)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
 		ON DUPLICATE KEY UPDATE
-		 title=VALUES(title),content=VALUES(content),content_len=VALUES(content_len),
+		 title=VALUES(title),content=VALUES(content),content_kind=VALUES(content_kind),content_len=VALUES(content_len),
 		 http_status=VALUES(http_status),fetched_at=VALUES(fetched_at),content_hash=VALUES(content_hash),
 		 simhash=VALUES(simhash),site_weight=VALUES(site_weight),shard=VALUES(shard),index_status=1,id=LAST_INSERT_ID(id)`,
-		doc.URL, doc.URLHash, doc.Domain, doc.Shard, doc.Title, doc.Content, doc.ContentLen, doc.HTTPStatus,
+		doc.URL, doc.URLHash, doc.Domain, doc.Shard, doc.Title, doc.Content, doc.ContentKindOrDefault(), doc.ContentLen, doc.HTTPStatus,
 		doc.FetchedAt, doc.ContentHash, doc.SimHash, doc.SiteWeight, doc.DynamicWeight, doc.TrustScore, doc.SpamScore, b2i(doc.IsHot))
 	if err != nil {
 		return err
@@ -237,10 +236,10 @@ func (ix *Indexer) afterIndex(ctx context.Context, doc *store.Document, tokens [
 	if ix.cache == nil || doc.ID == 0 {
 		return
 	}
-	ix.cache.ZAdd(ctx, "qz:hot:docs", redis.Z{Score: redisScore(time.Now()), Member: itoa(doc.ID)})
+	ix.cache.ZAddScored(ctx, "qz:hot:docs", redisScore(time.Now()), itoa(doc.ID))
 	// 裁剪低频调用，避免每篇一次往返
 	if doc.ID%64 == 0 {
-		ix.cache.ZRemRangeByRank(ctx, "qz:hot:docs", 0, int64(-ix.limits.MaxRedisDocs-1))
+		ix.cache.ZTrim(ctx, "qz:hot:docs", int64(ix.limits.MaxRedisDocs))
 	}
 	if ix.embedder != nil && ix.embedder.Enabled() && doc.ID != 0 {
 		text := doc.Title + "\n" + doc.Content

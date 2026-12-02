@@ -20,7 +20,7 @@ import (
 
 type Searcher struct {
 	db       *store.DB
-	cache    *store.Cache
+	cache    store.Cache
 	cfg      atomic.Pointer[config.SearchConfig]
 	embedder *index.Embedder
 	nodeID   string
@@ -47,7 +47,7 @@ func (s *Searcher) SetConfig(c config.SearchConfig) {
 // 它的结果才会被被动写进保活缓存——冷门查询不占缓存空间。
 const hotQueryMin = 3
 
-func New(db *store.DB, cache *store.Cache, cfg config.SearchConfig, embedder *index.Embedder, nodeID string) *Searcher {
+func New(db *store.DB, cache store.Cache, cfg config.SearchConfig, embedder *index.Embedder, nodeID string) *Searcher {
 	s := &Searcher{db: db, cache: cache, embedder: embedder, nodeID: nodeID}
 	s.cfg.Store(&cfg)
 	s.hotMax.Store(500)

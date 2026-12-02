@@ -199,6 +199,31 @@ func (m *Master) ensureSelf() {
 // SelfID 返回本节点 ID。
 func (m *Master) SelfID() string { return m.cfg.Cluster.NodeID }
 
+// Peer 下发给集群节点的对端信息。
+// 备份是节点间直连，接收方必须能验证发送方签名，所以这里带上密钥——
+// 同一集群内的节点本就互信，密钥不跨集群外泄。
+type Peer struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	Addr   string `json:"addr"`
+	Role   string `json:"role"`
+	Secret string `json:"secret"`
+}
+
+// PeerList 返回所有启用节点（含自己），供心跳下发。
+func (m *Master) PeerList() []Peer {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Peer, 0, len(m.nodes))
+	for _, n := range m.nodes {
+		if n == nil || !n.Enabled {
+			continue
+		}
+		out = append(out, Peer{NodeID: n.NodeID, Name: n.Name, Addr: n.Addr, Role: n.Role, Secret: n.Secret})
+	}
+	return out
+}
+
 // NodeSecret 返回节点密钥，供签名校验使用。
 func (m *Master) NodeSecret(nodeID string) (string, error) {
 	m.mu.RLock()
@@ -1316,6 +1341,8 @@ type HeartbeatResp struct {
 	Override        *config.NodeOverride    `json:"override"`
 	EmbeddingGlobal *config.EmbeddingConfig `json:"embedding_global"`
 	HeartbeatSec    int                     `json:"heartbeat_sec"`
+	// Peers 集群节点表：节点间备份要求接收方能校验任意成员的签名
+	Peers []Peer `json:"peers,omitempty"`
 }
 
 // ResetPreference 回到地址表首位，用于主入口恢复后切回去。

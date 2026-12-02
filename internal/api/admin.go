@@ -34,6 +34,8 @@ func (s *Server) routeAdmin(w http.ResponseWriter, r *http.Request, sub string) 
 		s.aNodeConfig(w, r)
 	case "databases":
 		s.aDatabases(w, r)
+	case "backup":
+		s.aBackup(w, r)
 	case "rules":
 		s.aRules(w, r)
 	case "seeds":
@@ -744,6 +746,19 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// 全文模式必须显式确认：只写 store_mode: full 不给 full_text_ack，直接拒绝而不是
+	// 悄悄降级——静默降级会让运营者以为自己开了全文，实际没开，反而更难排查。
+	if rc.StoreMode != nil && strings.EqualFold(strings.TrimSpace(*rc.StoreMode), "full") {
+		ack := s.cfg.Crawler.FullTextAck
+		if rc.FullTextAck != nil {
+			ack = *rc.FullTextAck
+		}
+		if !ack {
+			writeErr(w, 400, "存全文等于在你的服务器上复制整篇作品，需要同时提交 full_text_ack: true 表示已确认 TERMS.md 第 2、3 条；"+
+				"否则请用默认的 auto（站点 meta 摘要优先）或 snippet（只存正文前缀）")
+			return
+		}
+	}
 	if err := s.cfg.ApplyRuntimeJSON(string(out)); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -755,6 +770,7 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 		s.crawler.SetConcurrency(s.cfg.Crawler.Concurrency)
 		s.crawler.SetProxies(s.effectiveProxies())
 		s.crawler.SetUA(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg))
+		s.crawler.SetQueueCap(s.cfg.Crawler.QueueCap())
 	}
 	// 搜索权重同样热生效：检索器改持配置指针 + 版本化缓存键，
 	// 权重一改旧缓存立即失效，不用等重启或缓存过期。
@@ -831,7 +847,13 @@ func (s *Server) configSnapshot() map[string]interface{} {
 			"proxy_enabled":    s.cfg.Crawler.ProxyEnabled,
 			"snippet_only":     s.cfg.Crawler.SnippetOnly,
 			"snippet_only_len": s.cfg.Crawler.SnippetOnlyLen,
-			"max_depth":        s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
+			// 正文入库策略：auto=站点 meta 摘要优先 / snippet=只存前缀 / full=存全文（需确认）
+			"store_mode":        s.cfg.Crawler.StoreModeResolved(),
+			"full_text_ack":     s.cfg.Crawler.FullTextAck,
+			"queue_max_pending": s.cfg.Crawler.QueueCap(),
+			// 自定义 UA 不像机器人时给前端一条明确提示
+			"ua_warning": crawler.UAWarning(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg)),
+			"max_depth":  s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
 			"sitemap": s.cfg.Crawler.Sitemap,
@@ -926,7 +948,7 @@ func (s *Server) hotQueries(ctx context.Context, n int) []map[string]interface{}
 		return nil
 	}
 	key := "qz:hot:" + time.Now().Format("2006-01-02")
-	res, err := s.cache.ZRevRangeWithScores(ctx, key, 0, int64(n-1)).Result()
+	res, err := s.cache.ZRevAll(ctx, key, n)
 	if err != nil {
 		return nil
 	}

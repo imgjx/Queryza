@@ -57,6 +57,17 @@ func (d *DB) Migrate() error {
 			return fmt.Errorf("建表失败: %w", err)
 		}
 	}
+	// PostgreSQL 的增量列用 IF NOT EXISTS 直接补，语法幂等，不依赖 information_schema。
+	if d.engine == string(Postgres) {
+		for _, ddl := range []string{
+			`ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_kind VARCHAR(32) NOT NULL DEFAULT 'full'`,
+			`ALTER TABLE documents ADD COLUMN IF NOT EXISTS shard INT NOT NULL DEFAULT 0`,
+			`ALTER TABLE crawl_queue ADD COLUMN IF NOT EXISTS shard INT NOT NULL DEFAULT 0`,
+		} {
+			d.Exec(ddl)
+		}
+		return nil
+	}
 	// 下面的增量迁移依赖 information_schema 与 MySQL 专有语法，
 	// 只对 MySQL 生效；PostgreSQL 用完整 schema 建库，无需补列。
 	if d.engine != string(MySQL) {
@@ -79,6 +90,7 @@ func (d *DB) Migrate() error {
 		{"crawl_queue", "shard", "shard INT NOT NULL DEFAULT 0"},
 		{"domain_replicas", "shard", "shard INT NOT NULL DEFAULT 0"},
 		{"api_keys", "scopes", "scopes VARCHAR(255) NOT NULL DEFAULT 'search'"},
+		{"documents", "content_kind", "content_kind VARCHAR(32) NOT NULL DEFAULT 'full'"},
 	} {
 		d.ensureColumn(c.table, c.col, c.ddl)
 	}

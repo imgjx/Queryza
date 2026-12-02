@@ -1,8 +1,8 @@
 # Queryza
 
-分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL** + Redis，管理后台 Vue 3。
+分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL**，缓存默认**进程内内存**、Redis 可选，管理后台 Vue 3。
 
-当前版本 **v0.2.0**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.2.1**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
 > ⚠️ **使用前必读**：[免责声明](DISCLAIMER.md) 与 [使用条款](TERMS.md) 是本项目许可的一部分。本项目**不提供任何抓取数据、不运营任何公开实例**，抓什么、抓多少、抓到的内容怎么用，责任全部在使用者。
 
@@ -71,7 +71,7 @@
              └───┬────┘    └───┬────┘    └───┬────┘
                  └─────────────┼─────────────┘
                         MySQL（正排/倒排/元数据/副本归属）
-                        Redis（热数据/查询缓存/QPS/配额）
+                        缓存：进程内内存（默认）/ Redis（可选）
 
 域名 → 节点 是多对多：一个域名可在 N 个节点各存一份（replica_factor），
 但检索只向「主副本」要结果，副本平时不参与召回，仅用于故障接管。
@@ -81,7 +81,7 @@
 - **域名多副本**：每个域名分配 `replica_factor` 个节点（默认 1），其中一个为**主副本**，负责抓取与入库；检索只向主副本要结果，避免同一文档被多节点重复召回。
 - **故障接管**：主副本离线时，主节点先到持有该域名副本的节点代查（对调用方无感），心跳超时后自动把副本提为主副本。
 - **再均衡**：新节点加入后，把主副本从最忙的节点挪一部分给最闲的节点，同时补齐副本数。
-- **冷热分离**：冷数据落 MySQL；Redis 只放临时数据——热搜词、短 TTL 查询结果与**热门查询缓存**（一天内被搜到 ≥3 次的查询结果被动转入保活缓存，超过 `limits.max_hot_cache` 按「最久没人查」淘汰，支持节点独立配置）。Redis 永远不做数据库的替代，全量数据只在 MySQL。
+- **冷热分离**：冷数据落数据库；缓存只放临时数据——热搜词、短 TTL 查询结果与**热门查询缓存**（一天内被搜到 ≥3 次的查询结果被动转入保活缓存，超过 `limits.max_hot_cache` 按「最久没人查」淘汰，支持节点独立配置）。缓存永远不做数据库的替代，全量数据只在数据库里。默认用进程内内存实现，单机不需要额外运维 Redis；多节点共享热缓存时才切 `cache.engine: redis`。
 - **常驻抓取**：服务启动即抓、永不自停（`crawler.auto_start` 默认开）。队列耗尽后自动补种、重扫 sitemap（每 10 分钟）并开下一轮；`max_pages_per_run` 是「每轮上限」，轮间冷却 30 秒。
 - **节点鉴权**：节点与主节点之间的 `/internal/*` 接口全部走 HMAC-SHA256 签名，密钥一节点一把，未注册或已禁用的节点直接 403。
 - **中心调度单点**：主节点负责节点注册、心跳、域名分配与检索 fan-out；主节点不可用时集群无法调度（设计如此，后续可加主备）。
@@ -209,7 +209,8 @@ nodes:
 ```
 cmd/queryza/          程序入口（角色、参数、依赖装配）
 internal/config/      配置加载 + 节点级覆盖 + 运行时热更新
-internal/store/       逻辑表结构（唯一定义）+ 多方言 DDL、SQL 方言重写、连接、Redis 封装
+internal/store/       逻辑表结构（唯一定义）+ 多方言 DDL、SQL 方言重写、连接、缓存（内存/Redis）
+internal/backup/      节点间数据备份：导出/导入、策略与自动调度
 internal/algo/        cgo 封装 C++ 算法
 internal/embedding/   模型目录、Hub 下载、分词器、权重解析、推理、Provider 管理
 internal/crawler/     抓取器（请求头/代理组/robots）、HTML 解析、Frontier、主循环
@@ -230,7 +231,7 @@ configs/config.pgsql.yaml  PostgreSQL 示例配置
 - Go 1.21+
 - **g++（C++17）**：Transformer 前向内核是 C++ 实现（`algo/qztfm.cpp`），通过 **cgo 静态链接**进 `algo/libqzalgo.a`，再链进主程序。构建机必须有 g++，产出的二进制运行时不依赖 C++ 动态库。
 - 存储：**MySQL 8 / MariaDB 10.5+** 或 **PostgreSQL 13+**（`database.engine: mysql | pgsql`）
-- Redis
+- Redis（**可选**；默认进程内缓存，只有配 `cache.engine: redis` 才需要）
 - 本地向量模型不需要额外运行时（推理内核已静态链接进二进制），每个模型约 200 MB 磁盘
 
 ## 安装（预编译包）
@@ -238,10 +239,10 @@ configs/config.pgsql.yaml  PostgreSQL 示例配置
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.2.0-linux-amd64.tar.gz
-cd queryza-0.2.0-linux-amd64
+tar -xzf queryza-0.2.1-linux-amd64.tar.gz
+cd queryza-0.2.1-linux-amd64
 
-# 准备依赖：MySQL/MariaDB + Redis
+# 准备依赖：MySQL/MariaDB（或 PostgreSQL）；Redis 仅在 cache.engine=redis 时需要
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
   CREATE USER 'queryza'@'localhost' IDENTIFIED BY 'queryza';
   GRANT ALL ON queryza.* TO 'queryza'@'localhost';"
@@ -282,6 +283,20 @@ make dist          # 生成 dist/queryza-<version>-linux-amd64.tar.gz
 `QZ_ADMIN_USER` / `QZ_ADMIN_PASS` 覆盖）。
 
 ## 使用
+
+### 0. 首次启动：必须手动确认条款
+
+第一次启动会打印完整条款，并要求**手打「我同意」四个字**后回车：
+
+```
+ 条款版本 v2026-12-01。若你接受以上全部内容，请输入「我同意」四个字后回车：
+>
+```
+
+- 输入其他内容或直接回车 → 程序退出，不写入任何确认记录。
+- 确认后记录写入 `system_config`（含条款版本），后续启动不再询问。
+- 非交互环境（systemd / Docker / CI）用 `-accept-terms` 显式确认；这是明确的命令行选择，不是默认同意。
+- 条款变了（版本号变化）会重新询问一次。
 
 ### 1. 管理后台
 
@@ -486,12 +501,76 @@ curl -X POST http://127.0.0.1:8080/api/v1/admin/databases \
 （`availableNodes` → `DatabaseOwner`），建表、索引、检索都落在它身上；
 `algo: false` 表示这个节点只存数据、不参与计算。归属变更后分片会在下次同步时按新归属调整。
 
+## 节点间数据备份
+
+备份是**节点 A 把自己已有的数据推给节点 B**，不是让 B 去重新抓。抓取只发生在域名的主副本上，
+副本节点通过这条通道拿到一份可用数据——主副本失联时可以直接接手，不用祈祷站点还愿意被重新抓一遍。
+
+### 双向地址
+
+每个节点要知道主节点在哪（`master_addrs`），也要让别的节点找得到自己（`peer_addr`）：
+
+```yaml
+cluster:
+  master_addrs: ["https://master.example.com"]
+  advertise_addr: "http://10.0.0.2:8080"   # 集群内部地址
+  peer_addr: "https://node2.example.com"   # 对外域名，节点间备份推到这里
+```
+
+`peer_addr` 为空时回退 `advertise_addr`。节点注册时上报的就是这个地址，
+所以副本节点能从 `nodes` 表里查到推送目标。
+
+### 默认关闭，手动始终可用
+
+```yaml
+backup:
+  auto: false              # 默认关；打开才定时互备
+  interval_sec: 3600       # 每轮间隔
+  target_node: ""          # 空：按 domain_replicas 自动选副本
+  domains: []              # 空：本节点作为主副本的全部域名
+  max_docs: 50000          # 单次推送文档上限
+```
+
+后台「数据备份」页可随时手动触发，不依赖自动开关：
+
+```bash
+# 触发一次（域名省略表示本节点全部主副本域名）
+curl -X POST http://master:8080/api/v1/admin/backup \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"domains":["www.example.com"],"dst_node":"node-2"}'
+
+# 看策略与最近任务
+curl http://master:8080/api/v1/admin/backup -H "Authorization: Bearer $TOKEN"
+```
+
+### 传什么、不传什么
+
+- **传**：文档（标题、正文、权重、抓取时间）、倒排 `postings`、词项 `terms`。
+- **不传**：文档 ID（接收方按 `url_hash` 重新分配）、向量（各节点模型可能不同，跨模型搬运没有意义，接收方按自己的模型重算）。
+
+传输走 `POST /internal/backup/import`，gzip 压缩的 JSON Lines，HMAC 签名校验。
+读写超时在这个接口上单独放开——一个域名几十万条倒排，普通 API 的 15 秒读超时根本不够。
+
+### 幂等
+
+同一个域名重复推不会让数据膨胀：接收方先回退该文档旧倒排的词频（`df-1`）、删除旧行，再写入新数据。
+实测同一域名推两次，`documents` / `postings` / `terms.df` 三项完全不变。
+
+### 复制不是抓取
+
+副本节点不做抓取：它只从主副本接收数据。这既避免重复打站点，也让「多副本」这件事
+不变成「多爬几遍」。主副本失联后副本接手，下一个周期再由新的主副本对外提供数据。
+
 ## 配置要点
 
 | 配置 | 说明 |
 |---|---|
 | `server.admin_path_random` | 为 true 时启动随机生成 admin 路径 |
 | `database.engine` | `mysql` 或 `pgsql`，决定方言与建表语句；db 节点据此声明承载哪种库 |
+| `cache.engine` | `memory`（默认，进程内）或 `redis`；Redis 连不上会自动降级为内存而不是退出 |
+| `cluster.peer_addr` | 本节点对外可直连的地址/域名，节点间备份用它当推送目标；空则回退 `advertise_addr` |
+| `backup.auto` | **默认 false**。打开后按 `interval_sec` 自动互备；手动触发始终可用 |
+| `backup.target_node` / `domains` / `max_docs` | 固定目标节点 / 限定域名 / 单次推送文档上限（默认 50000） |
 | `crawler.mode` | `targeted` 只抓种子站点、关闭域名自发现；`full` 全网扩散 |
 | `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖。UA 不在此处设置 |
 | `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.2` |
@@ -556,12 +635,12 @@ nodes:
 ## 已知限制
 
 - **PostgreSQL 支持范围**：建表、文档写入、倒排、队列租约、检索这些核心链路已双引擎跑通（`go test -tags pgintegration` 可验证）。`information_schema` 增量迁移与列补齐只对 MySQL 生效；从旧 MySQL 库迁到 PG 需要重新抓取或自行导数。
-- **默认可识别 UA 会被站点拒绝**：部分站点对非浏览器 UA 直接 403，这是「不伪装」的固有代价。需要时可显式 `ua_override: true`，但请先确认合法性与站点条款。
+- **被站点拒绝就停下**：部分站点对任何非浏览器 UA 直接 403，或整段拦截数据中心 IP。这是站点明确的拒绝意愿，本系统的处理是记录并跳过该域名——不换 UA、不挂代理去硬闯。要拿某个站点的内容，正当途径是联系站点取得许可。
 - 向量索引是内存索引，有条数上限（默认 10 万条，另受 768 MB 预算约束）；超出后只索引最新文档，统计里会标记为截断。
 - HNSW 是近似检索：`ef=96` 时召回约 99%，不是精确解。
 - 中心调度为单点，无自动主备切换。
 - 倒排索引存 MySQL，大规模下建议改为专用索引文件或列存。
-- 部分站点（如 52pojie）有 Cloudflare 防护，默认请求头可能返回 403，需配置 Cookie 或代理。
+- 部分站点（如 52pojie）有 Cloudflare 防护，默认请求头返回 403 即视为站点拒绝收录，直接跳过，不尝试绕过。
 - 中文分词为 bigram 方案，无词典与词性，适合通用召回，专业领域可替换为词典分词。
 - 本地推理是 CPU 单机方案，模型跑在持有文档的节点上，每个这类节点都要各自下载一份模型。
 
