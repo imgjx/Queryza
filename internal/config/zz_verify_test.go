@@ -62,3 +62,18 @@ func TestQueueCapDefault(t *testing.T) {
 		t.Fatalf("应保留 5000，实际 %d", got)
 	}
 }
+
+// 瞬时并发上限：0/负数取默认 64，超出 4096 夹到 4096，正数原样。
+func TestMaxInflightResolved(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{0, 64}, {-3, 64}, {1, 1}, {48, 48}, {4096, 4096}, {99999, 4096},
+	}
+	for _, c := range cases {
+		if got := (CrawlerConfig{MaxInflight: c.in}).MaxInflightResolved(); got != c.want {
+			t.Fatalf("max_inflight=%d → %d，期望 %d", c.in, got, c.want)
+		}
+	}
+}

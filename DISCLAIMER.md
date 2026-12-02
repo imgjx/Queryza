@@ -1,10 +1,13 @@
 # 免责声明 / Disclaimer
 
-> 本文件是 Queryza 使用许可的组成部分，与 [LICENSE](LICENSE)、[TERMS.md](TERMS.md) 具有同等效力。
-> **不同意本声明任何一条，请立即停止使用本软件。**
+> 本文件说明作者的**责任范围**，是 [LICENSE](LICENSE) 中免责条款的展开，**不是许可条件**。
+> Queryza 按 MIT 许可发布（见 [LICENSE](LICENSE)），使用本软件不需要同意本文件；不同意其中任何一条，
+> 也不影响你依 MIT 许可使用、修改、分发本软件。
+> 与「这个工具打算用来做什么」相关的说明见 [USAGE-POLICY.md](USAGE-POLICY.md)。
 >
-> This file forms part of the Queryza license together with LICENSE and TERMS.md.
-> If you do not accept any part of it, stop using this software immediately.
+> This file explains the **scope of the authors' liability**; it expands the warranty disclaimer in
+> [LICENSE](LICENSE) and is **not a license condition**. No acceptance is required to use this software.
+> See [USAGE-POLICY.md](USAGE-POLICY.md) for the author's statement of intended use.
 
 ---
 
@@ -53,7 +56,7 @@ Queryza 以 MIT 许可「按现状」（AS IS）提供，不附带任何明示�
 
 ## 7. 声明变更
 
-本声明可能随版本更新调整，最新版本以仓库中的本文件为准。继续使用即视为接受更新后的声明。
+本声明可能随版本更新调整，最新版本以仓库中的本文件为准。调整不追溯改变 MIT 许可已授予你的权利。
 
 ---
 

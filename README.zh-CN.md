@@ -2,9 +2,9 @@
 
 分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL**，缓存默认**进程内内存**、Redis 可选，管理后台 Vue 3。
 
-当前版本 **v0.2.1**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.1.5**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
-> ⚠️ **使用前必读**：[免责声明](DISCLAIMER.md) 与 [使用条款](TERMS.md) 是本项目许可的一部分。本项目**不提供任何抓取数据、不运营任何公开实例**，抓什么、抓多少、抓到的内容怎么用，责任全部在使用者。
+> ⚠️ **先把话说清楚**：本项目按 [MIT 许可](LICENSE)发布，使用、修改、分发都**不需要先同意什么**，也不需要读完任何文档。[使用政策](USAGE-POLICY.md) 是作者对预期用途的声明，**不是许可条件**；[免责声明](DISCLAIMER.md) 展开许可证里的免责条款。本项目**不提供任何抓取数据、不运营任何公开实例**，抓什么、抓多少、抓到的内容怎么用，责任全部在使用者。
 
 [English](README.md) | 简体中文
 
@@ -19,12 +19,13 @@
 | 遵循 robots.txt | **强制** | 没有关闭开关。抓不到（404/超时）视为放行；站点点名 `QueryzaBot` 的段落同样生效 |
 | 抓取间隔 | 取较大值 | `max(per_domain_interval_ms, 站点 Crawl-delay)`，全局 400ms 不会盖掉站点声明的 5s |
 | 代理池 | **关闭** | 配了 `proxies` / `proxy_groups` 也不生效，必须显式 `proxy_enabled: true` |
-| UA 覆盖 | **关闭** | 默认固定 `QueryzaBot/0.2 (+仓库地址)`；要伪装必须显式 `ua_override: true` 并给出 UA 池 |
-| 正文入库 | 存全文 | 可改 `snippet_only: true`，只存标题 + 正文前缀（默认 480 字） |
+| UA 覆盖 | **关闭** | 默认固定 `QueryzaBot/0.1.5 (+仓库地址)`；要伪装必须显式 `ua_override: true` 并给出 UA 池 |
+| 正文入库 | **存摘要** | `store_mode: auto`：站点用 meta 声明了摘要就原样存站点给的，没有才存正文前缀（480 字）；要存全文必须显式 `full_text_ack: true` |
+| 瞬时并发 | **64** | `max_inflight` 是硬天花板，实际生效 `min(concurrency, max_inflight)`；后台把并发调到 500 也不会突破 |
 
-`snippet_only` 是最省硬盘、也最直接降低「向公众传播作品」争议的一招：检索仍靠词项统计正常进行，但库里没有全文，读者只能看到摘要并回源站点。代价是部分长文检索精度下降。
+存摘要（`auto` / `snippet`）是最省硬盘、也最直接降低「向公众传播作品」争议的一招：倒排仍按整页分词建立，召回不受影响，但库里没有全文，读者只能看到摘要并回源站点。代价是部分长文检索精度下降。
 
-**禁止事项**（完整条款见 [TERMS.md](TERMS.md)）：不得用本软件侵权转载（镜像站、内容农场、绕过付费墙、抹除权利管理信息）、不得修改 robots 强制逻辑、不得用代理/UA 绕过站点的访问控制决策、不得批量收集个人信息。违反即**自动终止**许可，须立即停止使用并删除全部副本。
+**作者不支持的用法**（完整说明见 [USAGE-POLICY.md](USAGE-POLICY.md)）：侵权转载（镜像站、内容农场、绕过付费墙、抹除权利管理信息）、修改 robots 强制逻辑、用代理/UA 绕过站点的访问控制决策、批量收集个人信息。这些都**不在本项目的设计意图内**，作者不为它们提供支持——但它们**不会**导致你的 MIT 许可失效（许可一旦授予就收不回来），只是其中不少行为本身可能违法或违约，后果由运营该实例的人承担。
 
 **移除渠道**：若你是权利人，请联系**部署该实例的运营者**——本项目作者无法访问、也无权删除他人实例中的数据。针对本项目代码或文档本身的主张，可通过仓库 Issue 提出。
 
@@ -239,8 +240,8 @@ configs/config.pgsql.yaml  PostgreSQL 示例配置
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.2.1-linux-amd64.tar.gz
-cd queryza-0.2.1-linux-amd64
+tar -xzf queryza-0.1.5-linux-amd64.tar.gz
+cd queryza-0.1.5-linux-amd64
 
 # 准备依赖：MySQL/MariaDB（或 PostgreSQL）；Redis 仅在 cache.engine=redis 时需要
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -284,19 +285,21 @@ make dist          # 生成 dist/queryza-<version>-linux-amd64.tar.gz
 
 ## 使用
 
-### 0. 首次启动：必须手动确认条款
+### 0. 首次启动：看一段提示，回车继续
 
-第一次启动会打印完整条款，并要求**手打「我同意」四个字**后回车：
+第一次启动会打印一段使用提示——作者把「这个工具是为哪些用法做的」写清楚，然后**回车继续**：
 
 ```
- 条款版本 v2026-12-01。若你接受以上全部内容，请输入「我同意」四个字后回车：
->
+ 使用提示（作者对预期用途的声明，不是许可条件）
+────────────────────────────────────────────────────────────────
+ 回车继续（想先读文档就 Ctrl+C 退出，读完再启动）：
 ```
 
-- 输入其他内容或直接回车 → 程序退出，不写入任何确认记录。
-- 确认后记录写入 `system_config`（含条款版本），后续启动不再询问。
-- 非交互环境（systemd / Docker / CI）用 `-accept-terms` 显式确认；这是明确的命令行选择，不是默认同意。
-- 条款变了（版本号变化）会重新询问一次。
+- **不需要同意任何东西**。这是 MIT 许可的软件，用、改、分发本来就不需要谁的许可；
+  提示只是把作者的立场摆在你面前，看完回车就走。
+- 非交互环境（systemd / Docker / CI）不等待输入，打印后直接启动；也可以加 `-skip-notice` 显式跳过等待。
+- 展示记录写入 `system_config`（key=`usage_notice`），同一版本只打印一次；内容改版会再打印一次。
+- 完整的预期用途说明见 [USAGE-POLICY.md](USAGE-POLICY.md)，责任范围见 [DISCLAIMER.md](DISCLAIMER.md)。
 
 ### 1. 管理后台
 
@@ -573,11 +576,15 @@ curl http://master:8080/api/v1/admin/backup -H "Authorization: Bearer $TOKEN"
 | `backup.target_node` / `domains` / `max_docs` | 固定目标节点 / 限定域名 / 单次推送文档上限（默认 50000） |
 | `crawler.mode` | `targeted` 只抓种子站点、关闭域名自发现；`full` 全网扩散 |
 | `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖。UA 不在此处设置 |
-| `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.2` |
+| `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.1.5` |
 | `crawler.proxy_enabled` | **默认 false**。代理池总开关，关闭时配了代理也不用 |
 | `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON），仅在 `proxy_enabled: true` 时生效 |
-| `crawler.snippet_only` | **默认 false**。为 true 时只存标题 + 正文前缀，不落全文 |
-| `crawler.snippet_only_len` | 只存摘要模式保留的字数，默认 480 |
+| `crawler.store_mode` | 正文入库策略：`auto`（默认，站点 meta 摘要优先）/ `snippet`（只存前缀）/ `full`（存全文） |
+| `crawler.full_text_ack` | **默认 false**。`store_mode: full` 必须同时置 true，否则后台直接 400 拒绝而不是静默降级 |
+| `crawler.snippet_only_len` | `auto` / `snippet` 保留的正文字数，默认 480 |
+| `crawler.concurrency` | 抓取 worker 数（想跑多快），默认 8；可在后台按节点覆盖并热生效 |
+| `crawler.max_inflight` | **瞬时并发上限**（同时在途的请求数），默认 64，取 `min(concurrency, max_inflight)` |
+| `crawler.queue_max_pending` | 瞬时待抓队列上限（pending 行数），默认 200000，到顶暂停入队 |
 | `crawler.per_domain_interval_ms` | 同域最小间隔；站点 `Crawl-delay` 更大时自动取站点值 |
 | `crawler.block_domains` | 黑名单，两种模式均生效 |
 | `crawler.sitemap` | 启动抓取时自动扫描 sitemap |
@@ -612,8 +619,8 @@ curl http://master:8080/api/v1/admin/backup -H "Authorization: Bearer $TOKEN"
 
 然后 `crawler.proxy_group: "default"` 或节点级覆盖。开启后抓取时按轮询选取代理。
 
-> 提醒：用代理隐藏来源、绕过站点的封禁或限流决策，属于 [TERMS.md](TERMS.md) 第 3.2 条禁止的行为。
-> 该能力只为测试、跨境访问、企业内网等正当场景保留，开启即表示你确认场景合法并自行承担后果。
+> 提醒：用代理隐藏来源、绕过站点的封禁或限流决策，不在 [USAGE-POLICY.md](USAGE-POLICY.md) 说明的预期用途内。
+> 该能力只为测试、跨境访问、企业内网等场景保留，开启即表示你确认场景合法并自行承担后果。
 
 ### 节点级配置
 
@@ -658,7 +665,7 @@ nodes:
 | 规则命中 | cnblogs、ithome、infoq、jianshu、douban、sspai 等按各自规则抽取 |
 | 向量 | `awaembedding-v1-flash` 本地推理，256 维 int8，3467 篇全部完成向量化；HNSW 建图 0.6 s，500 候选召回 0.57 ms，缓存命中端到端约 7ms |
 
-### 0.2.0：抓取质量与双引擎（实测）
+### 0.1.5：抓取质量与双引擎（实测）
 
 | 项目 | 结果 |
 |---|---|

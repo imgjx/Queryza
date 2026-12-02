@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -O3 -std=c++17 -fPIC
 GO ?= go
-VERSION ?= 0.2.1
+VERSION ?= 0.1.5
 
 .PHONY: all algo build run clean deps dist
 

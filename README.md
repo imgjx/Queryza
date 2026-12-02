@@ -2,9 +2,9 @@
 
 A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels** (cgo, statically linked `libqzalgo.a`), **MySQL or PostgreSQL** for storage, an **in-process cache by default** with Redis optional, Vue 3 for the admin console.
 
-Current version **v0.2.1**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+Current version **v0.1.5**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
-> ⚠️ **Read before use**: [DISCLAIMER.md](DISCLAIMER.md) and [TERMS.md](TERMS.md) are part of this project's license. This project **ships no crawled data and operates no public instance**. What you crawl, how much you crawl, and what you do with it is entirely your responsibility.
+> ⚠️ **Up front**: this project is released under the [MIT license](LICENSE) — using, modifying and redistributing it **requires no acceptance of anything**, and no reading of any document. [USAGE-POLICY.md](USAGE-POLICY.md) is the author's statement of intended use, **not a license condition**; [DISCLAIMER.md](DISCLAIMER.md) expands the warranty disclaimer in the license. This project **ships no crawled data and operates no public instance**. What you crawl, how much you crawl, and what you do with it is entirely your responsibility.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -19,12 +19,13 @@ These defaults are **deliberately tight**: evasion is a decision the operator ha
 | Follow robots.txt | **mandatory** | No off switch. A missing/failing robots.txt (404 / timeout) is treated as allow; a `QueryzaBot` section is honoured as well as `*` |
 | Crawl interval | larger of the two | `max(per_domain_interval_ms, site Crawl-delay)` — a global 400 ms never overrides a site's declared 5 s |
 | Proxy pool | **off** | `proxies` / `proxy_groups` are ignored unless `proxy_enabled: true` |
-| UA override | **off** | Fixed `QueryzaBot/0.2 (+repo URL)`. Disguising requires `ua_override: true` plus an explicit UA pool |
-| Stored body | full text | Switch to `snippet_only: true` to keep title + body prefix only (480 chars by default) |
+| UA override | **off** | Fixed `QueryzaBot/0.1.5 (+repo URL)`. Disguising requires `ua_override: true` plus an explicit UA pool |
+| Stored body | **site summary** | `store_mode: auto`: store the summary the site declares in meta when present, otherwise fall back to a body prefix (480 chars). Full text requires an explicit `full_text_ack: true` |
+| In-flight requests | **64** | `max_inflight` is a hard ceiling: the effective limit is `min(concurrency, max_inflight)`, so raising concurrency to 500 in the console never exceeds it |
 
-`snippet_only` is the cheapest way to both save disk and reduce "communicating a work to the public" exposure: retrieval still works off term statistics, but the database holds no full text — readers see a snippet and go back to the source. The trade-off is lower precision on long articles.
+Storing summaries (`auto` / `snippet`) is the cheapest way to both save disk and reduce "communicating a work to the public" exposure: postings are still built from the whole page, so recall is unaffected, but the database holds no full text — readers see a summary and go back to the source. The trade-off is lower precision on long articles.
 
-**Prohibited** (full text in [TERMS.md](TERMS.md)): no infringing republication with this software (mirror sites, content farms, paywall circumvention, stripping rights-management information), no modifying the mandatory robots logic, no using proxies/UA to override a site's access-control decision, no bulk collection of personal data. Violation **terminates the license automatically** — you must stop using it and delete all copies.
+**Uses the author does not support** (full text in [USAGE-POLICY.md](USAGE-POLICY.md)): infringing republication with this software (mirror sites, content farms, paywall circumvention, stripping rights-management information), modifying the mandatory robots logic, using proxies/UA to override a site's access-control decision, bulk collection of personal data. None of this is what the project is designed for, and the author provides no support for it — but none of it **terminates your MIT license** either (a granted MIT license cannot be revoked). Plenty of it may independently break the law or a site's terms, and the operator of the instance carries that. 
 
 **Removal requests**: if you are a rights holder, contact **the operator of the instance in question** — the project author cannot access, and has no right to delete, data in somebody else's deployment. Claims about this repository's code or documentation can go through the issue tracker.
 
@@ -237,8 +238,8 @@ configs/config.pgsql.yaml  PostgreSQL example
 Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.2.1-linux-amd64.tar.gz
-cd queryza-0.2.1-linux-amd64
+tar -xzf queryza-0.1.5-linux-amd64.tar.gz
+cd queryza-0.1.5-linux-amd64
 
 # prepare dependencies: MySQL/MariaDB (or PostgreSQL); Redis only when cache.engine=redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -279,19 +280,22 @@ On startup the terminal prints the random admin path and the login account (defa
 
 ## Usage
 
-### 0. First start: explicit consent required
+### 0. First start: read a notice, press Enter
 
-The first launch prints the full terms and waits for you to **type the word "我同意" (I agree)** and press Enter:
+The first launch prints a notice — the author stating what the tool is meant for — and waits for **Enter**:
 
 ```
- Terms version v2026-12-01. If you accept all of the above, type 我同意 and press Enter:
->
+ Usage notice (the author's statement of intended use, not a license condition)
+────────────────────────────────────────────────────────────────
+ Press Enter to continue (Ctrl+C to quit and read the docs first):
 ```
 
-- Anything else, including an empty line, exits the program without recording consent.
-- Once recorded in `system_config` (with the terms version), later starts do not ask again.
-- Non-interactive environments (systemd / Docker / CI) use `-accept-terms`; that is an explicit CLI choice, not a default.
-- If the terms version changes, the prompt returns.
+- **You do not have to agree to anything.** This is MIT-licensed software: using, modifying and redistributing it
+  never required anyone's permission. The notice just puts the author's position in front of you; press Enter and go.
+- Non-interactive environments (systemd / Docker / CI) do not wait — the notice is printed and startup continues.
+  `-skip-notice` skips the wait explicitly.
+- The fact that the notice was shown is recorded in `system_config` (key `usage_notice`), once per notice version.
+- The full statement of intended use is [USAGE-POLICY.md](USAGE-POLICY.md); liability scope is [DISCLAIMER.md](DISCLAIMER.md).
 
 ### 1. Admin console
 
@@ -553,11 +557,15 @@ A replica never crawls; it only receives from the primary. That keeps "more repl
 | `backup.target_node` / `domains` / `max_docs` | fixed target node / domain subset / per-run document cap (default 50000) |
 | `crawler.mode` | `targeted` crawls seed sites only, no domain discovery; `full` spreads across the web |
 | `crawler.default_headers` | global default request headers; `nodes.<id>.headers` overrides per node. The UA is not set here |
-| `crawler.ua_override` | **default false**. Only when enabled is the `user_agents` pool rotated; otherwise `QueryzaBot/0.2` is always used |
+| `crawler.ua_override` | **default false**. Only when enabled is the `user_agents` pool rotated; otherwise `QueryzaBot/0.1.5` is always used |
 | `crawler.proxy_enabled` | **default false**. Master switch for the proxy pool — proxies are ignored while it is off |
 | `crawler.proxy_group` | proxy group name; the list lives in `system_config.proxy_groups` (JSON), effective only with `proxy_enabled: true` |
-| `crawler.snippet_only` | **default false**. When true only the title plus a body prefix is stored, never the full text |
-| `crawler.snippet_only_len` | characters kept in snippet-only mode, default 480 |
+| `crawler.store_mode` | what gets stored: `auto` (default, site meta summary first) / `snippet` (prefix only) / `full` |
+| `crawler.full_text_ack` | **default false**. `store_mode: full` is rejected with a 400 unless this is true — no silent downgrade |
+| `crawler.snippet_only_len` | characters kept in `auto` / `snippet` mode, default 480 |
+| `crawler.concurrency` | crawl workers (how fast you want to go), default 8; overridable per node and hot-applied |
+| `crawler.max_inflight` | **in-flight ceiling** (requests actually outstanding), default 64; effective limit is `min(concurrency, max_inflight)` |
+| `crawler.queue_max_pending` | pending-queue ceiling in rows, default 200000; enqueueing pauses at the cap |
 | `crawler.per_domain_interval_ms` | minimum gap per domain; a larger site `Crawl-delay` wins automatically |
 | `crawler.block_domains` | blacklist, applies in both modes |
 | `crawler.sitemap` | discover sitemaps when a crawl starts |
@@ -592,9 +600,9 @@ Proxy groups live in the `system_config` table (key=`proxy_groups`):
 
 Then set `crawler.proxy_group: "default"` or override it per node. Once enabled, proxies are picked round-robin per request.
 
-> Reminder: hiding your origin or overriding a site's blocking / rate-limiting decision with proxies is prohibited by
-> [TERMS.md](TERMS.md) §3.2. The capability is kept for legitimate cases (testing, cross-border access, corporate
-> networks); enabling it means you confirm the use is lawful and accept the consequences.
+> Reminder: hiding your origin or overriding a site's blocking / rate-limiting decision with proxies is outside the
+> intended use described in [USAGE-POLICY.md](USAGE-POLICY.md). The capability is kept for cases such as testing,
+> cross-border access and corporate networks; enabling it means you confirm the use is lawful and accept the consequences.
 
 ### Node-level overrides
 
@@ -639,7 +647,7 @@ Local two-node setup (MariaDB + Redis, master + node-1, `replica_factor=2`):
 | Rule hits | cnblogs, ithome, infoq, jianshu, douban, sspai extracted by their own rules |
 | Vector | `awaembedding-v1-flash` local, 256-dim int8, all 3,467 documents embedded; HNSW built in 0.6 s, 0.57 ms per 500-candidate recall; ~7 ms end-to-end on cache hit |
 
-### 0.2.0: crawl quality and dual engine (measured)
+### 0.1.5: crawl quality and dual engine (measured)
 
 | Item | Result |
 |---|---|

@@ -82,3 +82,32 @@ func TestUAWarningNeedsBotToken(t *testing.T) {
 		t.Fatal("普通浏览器 UA 不该被识别为机器人")
 	}
 }
+
+// 瞬时并发上限必须是硬闸门：后台把 concurrency 调到 200，在途上限仍按 64 挡住。
+func TestInflightCapClampsConcurrency(t *testing.T) {
+	c := &Crawler{}
+	c.SetConcurrency(200)
+	c.SetInflightCap(64)
+	if got := c.limit(); got != 64 {
+		t.Fatalf("生效并发应为 64，实际 %d", got)
+	}
+	// 上调上限后放开
+	c.SetInflightCap(128)
+	if got := c.limit(); got != 128 {
+		t.Fatalf("上限调大后应为 128，实际 %d", got)
+	}
+	// 上限高于并发时以并发为准
+	c.SetInflightCap(1000)
+	if got := c.limit(); got != 200 {
+		t.Fatalf("上限高于并发时应为 200，实际 %d", got)
+	}
+	// 非法值回落默认 64，且仍受并发数约束
+	c.SetInflightCap(0)
+	if got := c.InflightCap(); got != 64 {
+		t.Fatalf("0 应回落 64，实际 %d", got)
+	}
+	c.SetConcurrency(8)
+	if got := c.limit(); got != 8 {
+		t.Fatalf("并发小于上限时应为 8，实际 %d", got)
+	}
+}

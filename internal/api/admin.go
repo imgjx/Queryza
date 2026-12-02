@@ -285,6 +285,14 @@ func (s *Server) aNodeWeight(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{"ok": true})
 }
 
+// inflightNow 当前在途抓取数；爬虫未初始化（纯检索节点）时为 0。
+func (s *Server) inflightNow() int64 {
+	if s.crawler == nil {
+		return 0
+	}
+	return s.crawler.InflightNow()
+}
+
 // aNodeConfig 读取 / 保存单个节点的独立配置（并发、同域间隔、代理组、请求头等）。
 func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node_id")
@@ -299,6 +307,7 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 			"override": ov[nodeID],
 			"defaults": map[string]interface{}{
 				"concurrency":            s.cfg.Crawler.Concurrency,
+				"max_inflight":           s.cfg.Crawler.MaxInflightResolved(),
 				"per_domain_interval_ms": s.cfg.Crawler.PerDomainIntervalMS,
 				"max_pages_per_run":      s.cfg.Crawler.MaxPagesPerRun,
 				"max_db_docs":            s.cfg.Limits.MaxDBDocsPerNode,
@@ -754,7 +763,8 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 			ack = *rc.FullTextAck
 		}
 		if !ack {
-			writeErr(w, 400, "存全文等于在你的服务器上复制整篇作品，需要同时提交 full_text_ack: true 表示已确认 TERMS.md 第 2、3 条；"+
+			writeErr(w, 400, "存全文等于在你的服务器上复制整篇作品，需要同时提交 full_text_ack: true 表示你自己确认过这件事（"+
+				"见 USAGE-POLICY.md 的说明，那是作者立场，不是许可条件）；"+
 				"否则请用默认的 auto（站点 meta 摘要优先）或 snippet（只存正文前缀）")
 			return
 		}
@@ -768,6 +778,7 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 	// 并发/代理池改动热生效，无需重启
 	if s.crawler != nil {
 		s.crawler.SetConcurrency(s.cfg.Crawler.Concurrency)
+		s.crawler.SetInflightCap(s.cfg.Crawler.MaxInflightResolved())
 		s.crawler.SetProxies(s.effectiveProxies())
 		s.crawler.SetUA(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg))
 		s.crawler.SetQueueCap(s.cfg.Crawler.QueueCap())
@@ -854,6 +865,8 @@ func (s *Server) configSnapshot() map[string]interface{} {
 			// 自定义 UA 不像机器人时给前端一条明确提示
 			"ua_warning": crawler.UAWarning(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg)),
 			"max_depth":  s.cfg.Crawler.MaxDepth, "concurrency": s.cfg.Crawler.Concurrency,
+			// 瞬时并发上限与实际在途数：调并发后能立刻看出天花板有没有顶住
+			"max_inflight": s.cfg.Crawler.MaxInflightResolved(), "inflight_now": s.inflightNow(),
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
 			"sitemap": s.cfg.Crawler.Sitemap,

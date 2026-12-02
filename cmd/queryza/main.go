@@ -38,7 +38,7 @@ func main() {
 	token := flag.String("token", "", "加入令牌（首次加入集群）")
 	secret := flag.String("secret", "", "节点通信密钥")
 	replica := flag.Int("replica", 0, "每个域名的副本数（主节点）")
-	acceptTerms := flag.Bool("accept-terms", false, "首次初始化时确认合规协议（非交互环境必须显式指定）")
+	skipNotice := flag.Bool("skip-notice", false, "跳过首次启动的使用提示，不等回车（非交互环境自动跳过）")
 	flag.Parse()
 
 	if *showVersion {
@@ -97,11 +97,9 @@ func main() {
 	} else if err := db.Migrate(); err != nil {
 		log.Fatalf("初始化数据库: %v", err)
 	}
-	// 合规闸门：首次初始化必须明确同意，否则不启动。
-	// 放在建表之后（确认记录写进 system_config），任何抓取/服务之前。
-	if err := ensureTermsConsent(db, *acceptTerms, cfg.Cluster.NodeID); err != nil {
-		log.Fatalf("合规确认: %v", err)
-	}
+	// 首次启动打印一次使用提示：说明作者对预期用途的立场，回车继续。
+	// 不是许可条件——MIT 许可下没有「同意后才能用」这回事，这里也不拦启动。
+	showUsageNotice(db, *skipNotice, cfg.Cluster.NodeID)
 	// 自定义 UA 缺少机器人标识时给一条警告：能抓，但站点认不出你是谁
 	if w := crawler.UAWarning(cfg.Crawler.UAOverride, uaPoolOf(cfg)); w != "" {
 		log.Printf("警告: %s", w)
@@ -327,6 +325,7 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 	}
 	if cr != nil {
 		cr.SetConcurrency(cfg.Crawler.Concurrency)
+		cr.SetInflightCap(cfg.Crawler.MaxInflightResolved())
 		cr.SetPerDomainIntervalMS(cfg.Crawler.PerDomainIntervalMS)
 		cr.SetMaxPages(cfg.Crawler.MaxPagesPerRun)
 		cr.SetProxies(loadProxies(db, cfg))
@@ -337,9 +336,9 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 	if se != nil {
 		se.SetHotCacheMax(int64(cfg.Limits.MaxHotCache))
 	}
-	log.Printf("已应用节点独立配置: 并发=%d 同域间隔=%dms 单次上限=%d 热门缓存=%d 向量=%s/%s",
-		cfg.Crawler.Concurrency, cfg.Crawler.PerDomainIntervalMS, cfg.Crawler.MaxPagesPerRun,
-		cfg.Limits.MaxHotCache, emb.Provider, emb.Model)
+	log.Printf("已应用节点独立配置: 并发=%d(瞬时上限=%d) 同域间隔=%dms 单次上限=%d 热门缓存=%d 向量=%s/%s",
+		cfg.Crawler.Concurrency, cfg.Crawler.MaxInflightResolved(), cfg.Crawler.PerDomainIntervalMS,
+		cfg.Crawler.MaxPagesPerRun, cfg.Limits.MaxHotCache, emb.Provider, emb.Model)
 	eb, _ := json.Marshal(emb)
 	return fp, string(eb)
 }

@@ -63,6 +63,7 @@ crawler:
   # 自发现的新域名（非种子）每域名入队预算，防止扩散失控；种子域名不受限
   discover_max_pages_per_domain: 50
   concurrency: 8
+  max_inflight: 64           # 瞬时并发上限（在途请求数），实际生效取 min(concurrency, max_inflight)
   # robots.txt 强制遵循：没有关闭开关。抓不到的（404/超时）视为放行，
   # 一旦站点给出明确规则就严格照办，站点点名 QueryzaBot 的段落同样生效。
   per_domain_interval_ms: 200   # 同域请求最小间隔，防 429；站点声明更大的 Crawl-delay 时以站点为准
@@ -91,7 +92,7 @@ crawler:
   #           没有声明才降级存正文前缀（snippet_only_len 字），库里不放全文。
   #   snippet 一律只存正文前缀，不落全文（最省硬盘）。
   #   full    存全文。等于在你自己的服务器上复制整篇作品，必须同时把
-  #           full_text_ack 设为 true（表示已确认 TERMS.md 第 2、3 条），
+  #           full_text_ack 设为 true（你自己确认过这件事，见 USAGE-POLICY.md），
   #           否则会被拒绝并降级为 auto。
   store_mode: auto
   full_text_ack: false

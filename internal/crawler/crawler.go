@@ -81,7 +81,9 @@ type Crawler struct {
 
 	// 抓取并发上限，可在后台按节点单独调整并热生效
 	concLimit atomic.Int64
-	inflight  atomic.Int64
+	// 瞬时并发上限：同一时刻真正在途的请求数天花板，与 concLimit 取小
+	inflightCap atomic.Int64
+	inflight    atomic.Int64
 	maxPages  atomic.Int64
 
 	// 动态 worker 池：Run 期间保存通道与 WaitGroup，SetConcurrency 调大时可即时扩容。
@@ -118,6 +120,7 @@ func New(cfg *config.Config, db *store.DB, cache store.Cache, nodeID string, pro
 		conc = 8
 	}
 	c.concLimit.Store(int64(conc))
+	c.inflightCap.Store(int64(cfg.Crawler.MaxInflightResolved()))
 	c.maxPages.Store(int64(cfg.Crawler.MaxPagesPerRun))
 	return c
 }
@@ -139,8 +142,35 @@ func (c *Crawler) SetConcurrency(n int) {
 	c.concLimit.Store(int64(n))
 }
 
-// Concurrency 当前生效的并发数。
+// Concurrency 当前配置的并发数（worker 数量与派发目标，实际在途还受瞬时上限约束）。
 func (c *Crawler) Concurrency() int { return int(c.concLimit.Load()) }
+
+// SetInflightCap 运行时调整瞬时并发上限（在途请求数）。<=0 回到默认 64。
+func (c *Crawler) SetInflightCap(n int) {
+	if n <= 0 {
+		n = 64
+	}
+	if n > 4096 {
+		n = 4096
+	}
+	c.inflightCap.Store(int64(n))
+}
+
+// InflightCap 当前瞬时并发上限。
+func (c *Crawler) InflightCap() int { return int(c.inflightCap.Load()) }
+
+// InflightNow 当前在途请求数（监控用）。
+func (c *Crawler) InflightNow() int64 { return c.inflight.Load() }
+
+// limit 实际生效的并发：worker 数与瞬时上限取小。
+// 后台把 concurrency 调大不会突破 max_inflight，这是硬闸门。
+func (c *Crawler) limit() int {
+	conc := int(c.concLimit.Load())
+	if capN := int(c.inflightCap.Load()); capN > 0 && capN < conc {
+		return capN
+	}
+	return conc
+}
 
 // SetProxies 运行时替换代理池（代理组切换后热生效）。
 func (c *Crawler) SetProxies(list []string) { c.fetcher.SetProxies(list) }
@@ -387,7 +417,7 @@ func (c *Crawler) Run(ctx context.Context) {
 	c.work, c.idxCh, c.fetchWG = work, idxCh, &fetchWG
 	c.workerN = 0
 	c.workerMu.Unlock()
-	c.spawnWorkers(ctx, c.Concurrency())
+	c.spawnWorkers(ctx, c.limit())
 
 	// 索引写库与抓取解耦：抓取不再等事务提交，索引也可批量攒批
 	var idxWG sync.WaitGroup
@@ -419,6 +449,9 @@ func (c *Crawler) Run(ctx context.Context) {
 func (c *Crawler) spawnWorkers(ctx context.Context, n int) {
 	c.workerMu.Lock()
 	defer c.workerMu.Unlock()
+	if n > c.limit() {
+		n = c.limit()
+	}
 	if c.work == nil || c.fetchWG == nil || n <= c.workerN {
 		return
 	}
@@ -455,7 +488,7 @@ func (c *Crawler) dispatch(ctx context.Context, out chan<- Task) {
 			return
 		}
 		// 并发调大后即时扩容 worker 池，并随并发数放大在途缓冲，避免高并发下 worker 空转。
-		conc := int(c.concLimit.Load())
+		conc := c.limit()
 		if conc > c.workerCount() {
 			c.spawnWorkers(ctx, conc)
 		}

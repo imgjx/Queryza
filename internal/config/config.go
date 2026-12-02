@@ -126,6 +126,10 @@ type CrawlerConfig struct {
 	MaxDepth       int    `yaml:"max_depth"`
 	MaxPagesPerRun int    `yaml:"max_pages_per_run"`
 	Concurrency    int    `yaml:"concurrency"`
+	// MaxInflight 抓取瞬时并发上限（同时在途的请求数）。concurrency 是「想要多少线程」，
+	// 这里是「最多允许多少个请求同时在外面」——后台把并发调大、或节点配置被误改成
+	// 一个离谱的数字时，实际压力仍然被这道天花板挡住。0 取默认 64，超出 4096 按 4096 处理。
+	MaxInflight int `yaml:"max_inflight"`
 
 	// UAOverride 是否启用自定义 UA 池。默认关闭——抓取一律使用可识别、
 	// 可追溯的 QueryzaBot 标识；要改成浏览器 UA 必须显式打开，属于使用者的主动决策。
@@ -149,7 +153,7 @@ type CrawlerConfig struct {
 	// ProxyGroups 代理组：一组一池，proxy_group 指定用哪一组；DB system_config.proxy_groups 可覆盖。
 	ProxyGroups map[string][]string `yaml:"proxy_groups"`
 
-	// StoreMode 正文入库策略（0.2.1 起取代 snippet_only，成为主开关）：
+	// StoreMode 正文入库策略（取代 snippet_only，成为主开关）：
 	//   auto    （默认）站点在页面里用 meta 声明了摘要就存站点给的，没有才降级存正文前缀
 	//   snippet 一律只存标题 + 正文前缀，不落全文档
 	//   full    存全文；必须同时 full_text_ack: true 才生效，否则自动降级为 auto
@@ -157,7 +161,7 @@ type CrawlerConfig struct {
 	// FullTextAck 全文模式的合规确认：只有它为 true 时 store_mode: full 才被接受。
 	// 存全文等于在你的服务器上复制整篇作品，需要使用者明确点头，不能靠默认值蒙过去。
 	FullTextAck bool `yaml:"full_text_ack"`
-	// SnippetOnly 0.2.0 的旧开关，保留兼容：store_mode 为空时它决定是 snippet 还是 auto。
+	// SnippetOnly 旧的布尔开关，保留兼容：store_mode 为空时它决定是 snippet 还是 auto。
 	SnippetOnly bool `yaml:"snippet_only"`
 	// SnippetOnlyLen 摘要模式下保留的正文字数（默认 480）。
 	SnippetOnlyLen int `yaml:"snippet_only_len"`
@@ -309,7 +313,7 @@ func defaults() *Config {
 		},
 		Crawler: CrawlerConfig{
 			Enabled: true, Mode: "targeted", TimeoutSec: 15, MaxDepth: 2, MaxPagesPerRun: 200,
-			Concurrency: 8, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			Concurrency: 8, MaxInflight: 64, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
 			// 合规默认：不伪装 UA、不走代理、存全文；前两项必须使用者显式开启。
 			UAOverride: false, ProxyEnabled: false, SnippetOnly: false, SnippetOnlyLen: 480,
 			// 合规默认：站点 meta 摘要优先，没有才存正文前缀；要存全文必须显式确认。
@@ -575,6 +579,7 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"crawler_mode":           c.Crawler.Mode,
 		"crawler_on":             c.Crawler.Enabled,
 		"concurrency":            c.Crawler.Concurrency,
+		"max_inflight":           c.Crawler.MaxInflightResolved(),
 		"per_domain_interval_ms": c.Crawler.PerDomainIntervalMS,
 		"max_pages_per_run":      c.Crawler.MaxPagesPerRun,
 		"proxy_group":            c.Crawler.ProxyGroup,
@@ -601,6 +606,7 @@ type RuntimeConfig struct {
 	Proxies        []string            `json:"proxies,omitempty"`
 	ProxyGroups    map[string][]string `json:"proxy_groups,omitempty"`
 	Concurrency    *int                `json:"concurrency,omitempty"`
+	MaxInflight    *int                `json:"max_inflight,omitempty"`
 	CrawlerEnabled *bool               `json:"crawler_enabled,omitempty"`
 	CrawlerSitemap *bool               `json:"crawler_sitemap,omitempty"`
 	DefaultHeaders map[string]string   `json:"default_headers,omitempty"`
@@ -610,7 +616,7 @@ type RuntimeConfig struct {
 	UserAgents     []string `json:"user_agents,omitempty"`
 	SnippetOnly    *bool    `json:"snippet_only,omitempty"`
 	SnippetOnlyLen *int     `json:"snippet_only_len,omitempty"`
-	// 0.2.1 的正文策略三件套
+	// 正文策略三件套
 	StoreMode       *string `json:"store_mode,omitempty"`
 	FullTextAck     *bool   `json:"full_text_ack,omitempty"`
 	QueueMaxPending *int    `json:"queue_max_pending,omitempty"`
@@ -655,6 +661,9 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	if rc.Concurrency != nil && *rc.Concurrency > 0 {
 		c.Crawler.Concurrency = *rc.Concurrency
 	}
+	if rc.MaxInflight != nil && *rc.MaxInflight > 0 {
+		c.Crawler.MaxInflight = *rc.MaxInflight
+	}
 	if rc.CrawlerEnabled != nil {
 		c.Crawler.Enabled = *rc.CrawlerEnabled
 	}
@@ -692,7 +701,7 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 }
 
 // StoreModeResolved 归一化正文入库策略，并处理两种「说了但没答应」的情况：
-//   - store_mode 为空：兼容 0.2.0 的 snippet_only（true → snippet，false → auto）
+//   - store_mode 为空：兼容旧的 snippet_only（true → snippet，false → auto）
 //   - store_mode: full 但 full_text_ack 不为 true：强制降级为 auto，不静默存全文
 func (cc CrawlerConfig) StoreModeResolved() string {
 	m := strings.ToLower(strings.TrimSpace(cc.StoreMode))
@@ -721,6 +730,22 @@ func (cc CrawlerConfig) QueueCap() int {
 		return 200000
 	}
 	return cc.QueueMaxPending
+}
+
+// MaxInflightResolved 抓取瞬时并发上限的生效值。
+//
+// 与 concurrency 的分工：concurrency 决定起多少个 worker（想跑多快），
+// max_inflight 决定同一时刻最多有多少个请求真正在外面（最多压多大）。
+// 实际生效值取两者较小者，所以把 concurrency 调到 200、上限留在 64 时，
+// 真实并发仍然是 64——后台调参、节点配置被误改都不会把目标站点打穿。
+func (cc CrawlerConfig) MaxInflightResolved() int {
+	if cc.MaxInflight <= 0 {
+		return 64
+	}
+	if cc.MaxInflight > 4096 {
+		return 4096
+	}
+	return cc.MaxInflight
 }
 
 // mergeJSONFields 把 src 中「请求里确实出现过的字段」写回 dst，未出现的保留原值。

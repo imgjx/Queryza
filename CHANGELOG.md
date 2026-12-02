@@ -2,9 +2,15 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.2.1] - 2026-12-02
+## [0.1.5] - 2026-12-03
 
-本轮四块：**站点 meta 摘要优先 + 默认只存摘要**、**缓存默认改用进程内内存**、**节点间数据备份**、**合规口径与首次启动闸门**。
+> **版本号说明**：这批改动原先发布为 `0.2.0` 与 `0.2.1`，现合并回 `0.1.5`——功能全在，版本号回调。
+> 同时修正了两份文档的性质：LICENSE 保持 MIT 不动，`TERMS.md` 改名 `USAGE-POLICY.md` 并明确
+> 「这是作者对预期用途的声明，不是许可条件」，首启也不再要求手打「我同意」。
+> 已部署 0.2.x 的实例无需迁移，数据与配置完全兼容。
+
+本轮六块：**站点 meta 摘要优先 + 默认只存摘要**、**缓存默认改用进程内内存**、**节点间数据备份**、
+**双引擎与 db 节点**、**合规默认值收紧**、**抓取瞬时并发上限**。
 
 ### 站点声明优先，默认不存全文
 
@@ -41,18 +47,29 @@
   后台 `GET/PUT/POST /api/v1/admin/backup` 看状态、改策略、立即执行。
 - 心跳响应新增 `peers`：节点表随心跳下发，接收方才能验证任意成员的签名；密钥查询支持库回退，新同步的节点无需重启。
 
-### 合规口径与首次启动
+### 使用提示与文档口径
 
-- **首次初始化必须手动确认**：终端提示完整条款，要求**手打「我同意」**四个字；非交互环境用 `-accept-terms`。
-  确认记录写入 `system_config`（含条款版本），不同意直接退出。
-- **robots.txt 请求改用当前生效的 UA**：问规则的身份与用规则的身份必须是同一个，站点点名段落才对得上。
-- **自定义 UA 缺少机器人标识时启动告警**：UA 里没有 bot / spider / crawler 等字样，站点无法把请求对应到
-  robots 段落、也无法联系你。只提醒不阻断——怎么标识自己由使用者决定，后果也由使用者承担。
-- **已知限制改口径**：删掉「需要时可以打开 ua_override」这种事实上在教人绕过的写法，
-  改为「站点返回 403 就是明确的拒绝，记录并跳过该域名，不换 UA、不挂代理硬闯」。
-- 抓取队列新增**瞬时待抓上限** `queue_max_pending`（默认 200000，只统计 pending 行）：
-  sitemap 一次能灌几十万条 URL，到顶暂停入队，消费掉自动恢复，并打一条节流日志说明原因。
-  与原有的表总行数上限构成两道闸门。
+原先把 `TERMS.md` 写成「本项目许可的一部分」，并写了「违反即自动终止授权」。这两句都不成立：
+MIT 许可一旦授予，作者无权附加条件，也无权收回。已改成：
+
+- **LICENSE 不动**，仍是标准 MIT 全文。
+- **`TERMS.md` → `USAGE-POLICY.md`**：开头明写「这是作者对预期用途的声明，不是许可条件」，
+  并加一节说明「本文件不授予、也不削减任何权利；违反本文件不会导致 MIT 许可终止」，与 LICENSE 冲突时以 LICENSE 为准。
+- 删掉「part of this project's license」和「自动终止授权」两类表述；`DISCLAIMER.md` 顶部同步降级为
+  「展开许可证里的免责条款，不是许可条件」；README 的「禁止事项」改为「作者不支持的用法」。
+- **首次启动不再要求手打「我同意」**：打印一段使用提示，**回车继续**。让使用者先「签字」才准运行这段代码，
+  MIT 下没有正当性——别人没有义务先同意什么才能用。非交互环境（systemd / Docker / CI）打印后直接继续；
+  `-accept-terms` 换为 `-skip-notice`（跳过等待）。
+- 展示记录仍写 `system_config`（key 由 `terms_consent` 改为 `usage_notice`），只是运营留痕，不是授权凭证。
+
+### 抓取瞬时并发上限
+
+队列有 `queue_max_pending`，并发原来只有 `concurrency` 一道口子：后台或节点配置把它调大就直接生效，没有天花板。
+
+- 新增 `crawler.max_inflight`（默认 64，上限 4096），**实际生效取 `min(concurrency, max_inflight)`**。
+- 派发与 worker 池两处同时受它约束，`spawnWorkers` 内部再夹一道，绕过调度器也扩不出去。
+- 后台配置页与 `/api/v1/admin/config` 暴露 `max_inflight` 与当前 `inflight_now`，改完立即热生效。
+- 配套单测：`limit()` 在「并发 200 / 上限 64」「上限 1000 / 并发 200」等组合下的取值。
 
 ### 测试
 
@@ -60,11 +77,13 @@
 - 新增 `internal/crawler/zz_meta_test.go`：meta 摘要优先级、`storableText` 三档策略、UA 可识别性告警。
 - `internal/config/zz_verify_test.go` 补 `StoreModeResolved` 与 `QueueCap`。
 
-## [0.2.0] - 2026-12-01
+### 同批合并：双引擎、C 链接前向与检索质量
 
-本轮五块：**双数据库引擎（MySQL / PostgreSQL）与 `db` 节点**、**Transformer 前向改为 C 链接**、**合规默认值收紧（robots 强制 / 代理与 UA 默认关闭 / snippet_only）**、**检索质量修复（位置权重、配置热更新）**、**免责声明与使用条款独立成文件**。
+同一版本里并入的另外一批改动：**双数据库引擎（MySQL / PostgreSQL）与 `db` 节点**、
+**Transformer 前向改为 C 链接**、**合规默认值收紧（robots 强制 / 代理与 UA 默认关闭）**、
+**检索质量修复（位置权重、配置热更新）**。
 
-### 双引擎与 db 节点
+#### 双引擎与 db 节点
 
 - 新增 `database.engine: mysql | pgsql`。表结构只在 `internal/store/schema.go` 定义一次（逻辑列、主键、索引），再按引擎渲染 DDL，不再维护两份建表脚本。
 - 新增 `internal/store/dialect.go`：驱动级 SQL 重写层，MySQL 完全透传，PostgreSQL 自动改写
@@ -78,14 +97,14 @@
   **归属节点就是跑算法的节点**（`availableNodes` 先按 `DatabaseOwner` 收窄候选），`algo: false` 表示只存不分算。
 - `index` 层适配 PG 无自增返回：插入后 `LastInsertId` 为 0 时按 `url_hash` 回查；`is_hot` 由 bool 改 int 绑定（PG int2 不收 bool）。
 
-### Transformer 前向改为 C 链接
+#### Transformer 前向改为 C 链接
 
 - `internal/embedding/tfm_cgo.go` 通过 cgo 调 `algo/qztfm.cpp`，线性层、LayerNorm、Attention、FFN 全部在 C++ 侧，
   Go 只做 goroutine 级并行编排。算子随 `libqzalgo.a` 静态链接进二进制，运行时无 C++ 动态库依赖，也没有 Python / ONNX Runtime。
 - 权重仍是 fp32 反量化后喂给 C，量化（int8 / int4）行为不变；精度测试保持 awa 余弦 ≥0.9999、BGE / M3E 逐位一致。
 - 构建机必须有 g++（C++17）；交叉编译须带 `CGO_ENABLED=1`。README 依赖段与「向量模型」段口径同步更新。
 
-### 合规默认值收紧
+#### 合规默认值收紧
 
 把「规避」从开箱能力改成使用者的主动决策：
 
@@ -95,10 +114,10 @@
 - **UA 覆盖默认关闭**（新增 `crawler.ua_override`，默认 false）：默认固定 `QueryzaBot/0.2 (+仓库地址)`；`DefaultHeaders` 里的浏览器 UA 已移除。
 - **新增 `crawler.snippet_only`（默认 false）与 `snippet_only_len`（默认 480）**：开启后只入库标题 + 正文前缀，
   检索照常用词项统计，但库里没有全文。省硬盘，也直接降低「向公众传播作品」的争议。
-- 新增 `DISCLAIMER.md`（免责声明）与 `TERMS.md`（使用条款，含禁止侵权转载、禁止绕过站点访问控制、**自动终止条款**），
-  均为独立文件，README 顶部加必读引用与「合规与使用边界」表。
+- 新增 `DISCLAIMER.md`（免责声明）与使用政策文件（当时名为 `TERMS.md`，0.1.5 起改为 `USAGE-POLICY.md`
+  并降级为「作者对预期用途的声明，不是许可条件」），README 顶部加必读引用与「合规与使用边界」表。
 
-### 检索质量
+#### 检索质量
 
 - **位置权重修复**：原来 `posB = 1 - first/len(content)` 在长文上恒约 0.99，且加性写法被常数淹没，位置权重形同虚设。
   改为分段衰减 `posScore`（≤200 字 1.0，逐段降到 >5000 字 0.2）并**乘性放大相关性分**。A/B 排序重合度从 20/20 降到 4/20，导航文案污染从 2.33% 降到 0.47%。
@@ -108,15 +127,15 @@
   修掉「只提交部分字段导致 bm25_k1 / b / snippet_len 被写成 0」。
 - 抓取侧：列表页识别与短页过滤加强；摘要统一从正文首句起，不再因为关键词首现在 160 字后而跳进「相关推荐」。
 
-### 其它
+#### 其它
 
-- `Makefile` / `scripts/dist.sh` 版本号升到 `0.2.0`。
+- `Makefile` / `scripts/dist.sh` 版本号随发布更新。
 - 新增 `configs/config.pgsql.yaml` 示例配置。
 - 新增测试：`internal/crawler/zz_compliance_test.go`（robots / Crawl-delay / UA / snippet_only）、
   `internal/store/zz_dialect_test.go`（方言重写 + DDL 悬空逗号）、`internal/store/pg_integration_test.go`（`-tags pgintegration` 真连 PG 跑 upsert / 倒排 / 队列租约）、
   `internal/config/zz_verify_test.go`、`internal/search/zz_verify_test.go`。
 - 实测：PostgreSQL 实例抓取入库 330 篇 / 201,676 条倒排 / 74,014 个词项；db 节点按 42 条 DDL 建出 16 张表。
-- 已知限制：PG 的 `information_schema` 增量迁移与列补齐仍只对 MySQL 生效；默认可识别 UA 会被部分站点 403（这是不伪装的固有代价）。
+- 已知限制：PG 的 `information_schema` 增量迁移与列补齐仍只对 MySQL 生效；默认可识别 UA 会被部分站点 403（这是不伪装的固有代价）——站点返回 403 就是明确拒绝，记录并跳过，不换 UA 硬闯。
 
 ## [0.1.4] - 2026-12-01
 

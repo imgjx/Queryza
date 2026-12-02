@@ -26,7 +26,7 @@ type FetchResult struct {
 
 // defaultUA 默认标识：可识别、可追溯、带项目地址。抓取一律用它，
 // 除非使用者显式打开 ua_override 并给出自己的 UA 池。
-const defaultUA = "QueryzaBot/0.2 (+https://github.com/imgjx/Queryza)"
+const defaultUA = "QueryzaBot/0.1.5 (+https://github.com/imgjx/Queryza)"
 
 // Fetcher 负责单页抓取：请求头、可选代理池、robots 强制遵循、同域限速。
 // robots.txt 不可关闭：这是硬约束，不是配置项。
