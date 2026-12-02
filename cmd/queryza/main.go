@@ -39,6 +39,9 @@ func main() {
 	secret := flag.String("secret", "", "节点通信密钥")
 	replica := flag.Int("replica", 0, "每个域名的副本数（主节点）")
 	skipNotice := flag.Bool("skip-notice", false, "跳过首次启动的使用提示，不等回车（非交互环境自动跳过）")
+	// 旧参数保留为别名：0.2.x 的 systemd 单元 / 启动脚本里可能已经写了它，
+	// 未知参数会让 flag 解析直接退出，不该因为改个名字就把在跑的实例停掉。
+	acceptTermsLegacy := flag.Bool("accept-terms", false, "已废弃，等同 -skip-notice（保留兼容旧脚本）")
 	flag.Parse()
 
 	if *showVersion {
@@ -99,7 +102,7 @@ func main() {
 	}
 	// 首次启动打印一次使用提示：说明作者对预期用途的立场，回车继续。
 	// 不是许可条件——MIT 许可下没有「同意后才能用」这回事，这里也不拦启动。
-	showUsageNotice(db, *skipNotice, cfg.Cluster.NodeID)
+	showUsageNotice(db, *skipNotice || *acceptTermsLegacy, cfg.Cluster.NodeID)
 	// 自定义 UA 缺少机器人标识时给一条警告：能抓，但站点认不出你是谁
 	if w := crawler.UAWarning(cfg.Crawler.UAOverride, uaPoolOf(cfg)); w != "" {
 		log.Printf("警告: %s", w)
