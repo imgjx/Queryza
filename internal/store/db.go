@@ -66,6 +66,7 @@ func (d *DB) Migrate() error {
 		} {
 			d.Exec(ddl)
 		}
+		d.Exec(`CREATE INDEX IF NOT EXISTS idx_status_len ON documents(index_status, content_len)`)
 		return nil
 	}
 	// 下面的增量迁移依赖 information_schema 与 MySQL 专有语法，
@@ -78,6 +79,8 @@ func (d *DB) Migrate() error {
 	d.ensureIndex("documents", "idx_content_hash", "KEY idx_content_hash (content_hash)")
 	// 分片检索按 (domain,shard) 过滤
 	d.ensureIndex("documents", "idx_domain_shard", "KEY idx_domain_shard (domain, shard)")
+	// BM25 每次检索都要 N 与 avgdl；老库没这条覆盖索引会全表扫，7 万行实测 8.8 秒
+	d.ensureIndex("documents", "idx_status_len", "KEY idx_status_len (index_status, content_len)")
 
 	// 增量列：老库升级时补齐
 	for _, c := range []struct{ table, col, ddl string }{

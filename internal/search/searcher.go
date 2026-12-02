@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,38 @@ type Searcher struct {
 	hotMax atomic.Int64
 	// cfgVer 配置版本：权重一变缓存键就变，旧结果立刻失效，无需等 60 秒过期
 	cfgVer atomic.Int64
+
+	// 语料统计缓存（N 与 avgdl）。BM25 的这两个量只随入库量缓慢变化，
+	// 却要一条 COUNT(*)+AVG(content_len) 才能拿到——7 万行全表扫实测 8.8 秒，
+	// 每个查询都付一次，检索延迟就从几十毫秒变成十秒。缓存 60 秒足够。
+	statMu sync.Mutex
+	statN  int
+	statDL float64
+	statAt time.Time
+}
+
+// corpusStats 返回 (文档数, 平均正文长度)，60 秒内复用。
+func (s *Searcher) corpusStats(ctx context.Context) (int, float64) {
+	s.statMu.Lock()
+	if s.statN > 0 && time.Since(s.statAt) < 60*time.Second {
+		n, dl := s.statN, s.statDL
+		s.statMu.Unlock()
+		return n, dl
+	}
+	s.statMu.Unlock()
+
+	var n int
+	var avg float64
+	s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(AVG(content_len),1) FROM documents WHERE index_status=1`).Scan(&n, &avg)
+	if avg <= 0 {
+		avg = 1
+	}
+	if n > 0 {
+		s.statMu.Lock()
+		s.statN, s.statDL, s.statAt = n, avg, time.Now()
+		s.statMu.Unlock()
+	}
+	return n, avg
 }
 
 // sc 取当前生效的搜索配置。
@@ -154,12 +187,7 @@ func (s *Searcher) search(ctx context.Context, query string, topK int, allow map
 		return s.searchMem(ctx, query, tokens, topK, allow, ck, start)
 	}
 
-	var N int
-	var avgdl float64
-	s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(AVG(content_len),1) FROM documents WHERE index_status=1`).Scan(&N, &avgdl)
-	if avgdl <= 0 {
-		avgdl = 1
-	}
+	N, avgdl := s.corpusStats(ctx)
 
 	kw := map[int64]float64{}
 	if N > 0 {

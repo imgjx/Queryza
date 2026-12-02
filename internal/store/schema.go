@@ -224,6 +224,10 @@ var tables = []tblDef{
 			{Name: "idx_hot", Cols: []string{"is_hot"}},
 			{Name: "idx_simhash", Cols: []string{"simhash"}},
 			{Name: "idx_domain_shard", Cols: []string{"domain", "shard"}},
+			// covering index：BM25 每次检索都要 N 与 avgdl，即
+			// COUNT(*)/AVG(content_len) WHERE index_status=1。没有它就得全表扫，
+			// 7 万行实测 8.8 秒——查询本身几百毫秒，时间全耗在这条统计上。
+			{Name: "idx_status_len", Cols: []string{"index_status", "content_len"}},
 		},
 	},
 	{
