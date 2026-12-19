@@ -53,7 +53,20 @@ func normCfg(c config.EmbeddingConfig) config.EmbeddingConfig {
 		c.BatchSize = 8
 	}
 	c.Quantize = NormalizeQuant(c.Quantize)
+	if c.TruncateDim < 0 {
+		c.TruncateDim = 0
+	}
 	return c
+}
+
+// effectiveTruncateDim 返回生效的截断维度：0 表示不截断。
+// 只有配置值小于模型输出维度时才截断，否则视为无效回退全维度。
+func (m *Manager) effectiveTruncateDim(modelDim int) int {
+	t := m.cfg.TruncateDim
+	if t > 0 && modelDim > 0 && t < modelDim {
+		return t
+	}
+	return 0
 }
 
 func (m *Manager) Config() config.EmbeddingConfig {
@@ -302,7 +315,11 @@ func (m *Manager) Dim() int {
 	if m.provider == nil {
 		return 0
 	}
-	return m.provider.Dim()
+	d := m.provider.Dim()
+	if t := m.effectiveTruncateDim(d); t > 0 {
+		return t
+	}
+	return d
 }
 
 func (m *Manager) providerSnapshot() Provider {
@@ -316,7 +333,19 @@ func (m *Manager) Embed(ctx context.Context, texts []string) ([][]float32, error
 	if p == nil {
 		return nil, fmt.Errorf("向量模型未就绪")
 	}
-	return p.Embed(ctx, texts)
+	vecs, err := p.Embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	t := m.effectiveTruncateDim(p.Dim())
+	m.mu.RUnlock()
+	if t > 0 {
+		for i := range vecs {
+			vecs[i] = TruncateVec(vecs[i], t)
+		}
+	}
+	return vecs, nil
 }
 
 // EmbedQuery 对检索查询做向量化：本地模型若声明了查询指令，自动加前缀。
@@ -337,7 +366,10 @@ func (m *Manager) EmbedQuery(ctx context.Context, text string) ([]float32, error
 	if len(vecs) == 0 {
 		return nil, fmt.Errorf("向量为空")
 	}
-	return vecs[0], nil
+	m.mu.RLock()
+	t := m.effectiveTruncateDim(p.Dim())
+	m.mu.RUnlock()
+	return TruncateVec(vecs[0], t), nil
 }
 
 func (m *Manager) SetEmbeddedDocs(n int64) {
@@ -357,6 +389,10 @@ func (m *Manager) Status() Status {
 		if st.State == "ready" {
 			st.Provider = info.Provider
 			st.Dim = info.Dim
+			st.TruncateDim = m.effectiveTruncateDim(info.Dim)
+			if st.TruncateDim > 0 {
+				st.Dim = st.TruncateDim
+			}
 			st.Pooling = info.Pooling
 			st.Threads = info.Threads
 			st.Dir = info.Dir

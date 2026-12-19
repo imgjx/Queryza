@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -204,6 +205,29 @@ func (p *LocalProvider) Info() Status {
 		Ready: true, CacheHit: hits, CacheMiss: misses,
 		LoadedAt: time.Now().Format(time.RFC3339),
 	}
+}
+
+// TruncateDim 维度截断：只保留向量前 dim 维并重新做 L2 归一化。
+// 截断后余弦检索的计算量与存储随维度线性下降；dim<=0 或 >=len(vec) 时原样返回拷贝。
+func TruncateVec(vec []float32, dim int) []float32 {
+	if dim <= 0 || dim >= len(vec) {
+		out := make([]float32, len(vec))
+		copy(out, vec)
+		return out
+	}
+	out := make([]float32, dim)
+	copy(out, vec[:dim])
+	var norm float64
+	for _, v := range out {
+		norm += float64(v) * float64(v)
+	}
+	if norm > 0 {
+		s := float32(1 / math.Sqrt(norm))
+		for i := range out {
+			out[i] *= s
+		}
+	}
+	return out
 }
 
 func (p *LocalProvider) Close() error { return nil }

@@ -233,6 +233,11 @@ type EmbeddingConfig struct {
 	// Quantize 本地模型量化档位：int8（默认，模型自带 int8 权重优先）| int4 | off(fp32)。
 	// 只在节点独立配置里生效：量化是部署期行为，跟机器内存与模型文件绑定。
 	Quantize string `yaml:"quantize" json:"quantize"`
+	// TruncateDim 维度截断（Matryoshka 式加速）：只保留向量前 N 维并重新归一化，
+	// 入库 BLOB 与检索余弦计算都减半，精度略降。0 表示不截断（用模型全维度）。
+	// 必须小于模型输出维度（如 256 维模型可设 128）；入库后切换会导致新旧向量维度不一致，
+	// 需要重建向量索引或重新回填。
+	TruncateDim int `yaml:"truncate_dim" json:"truncate_dim"`
 }
 
 // NodeEmbedding 是节点级向量配置；nil 表示继承全局（即共用主配置）。
@@ -248,6 +253,8 @@ type NodeEmbedding struct {
 	AutoDownload *bool   `yaml:"auto_download" json:"auto_download,omitempty"`
 	// Quantize 本地部署的量化档位：int8（默认）| int4 | off
 	Quantize *string `yaml:"quantize" json:"quantize,omitempty"`
+	// TruncateDim 维度截断：只保留前 N 维（0 = 不截断，继承全局）
+	TruncateDim *int `yaml:"truncate_dim" json:"truncate_dim,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -505,6 +512,9 @@ func EmbeddingFrom(base EmbeddingConfig, o NodeOverride) EmbeddingConfig {
 	if ne.Quantize != nil {
 		e.Quantize = *ne.Quantize
 	}
+	if ne.TruncateDim != nil {
+		e.TruncateDim = *ne.TruncateDim
+	}
 	return e
 }
 
@@ -592,6 +602,7 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"embedding_provider":     c.Embedding.Provider,
 		"embedding_model":        c.Embedding.Model,
 		"embedding_dim":          c.Embedding.Dim,
+		"embedding_truncate_dim": c.Embedding.TruncateDim,
 		"embedding_threads":      c.Embedding.Threads,
 	}
 }

@@ -170,11 +170,13 @@ type LoadedModel struct {
 
 // Status 供后台与心跳展示，字段全部可 JSON 序列化。
 type Status struct {
-	State        string    `json:"state"` // disabled | idle | downloading | loading | ready | error
-	Provider     string    `json:"provider"`
-	Model        string    `json:"model"`
-	ModelName    string    `json:"model_name"`
-	Dim          int       `json:"dim"`
+	State     string `json:"state"` // disabled | idle | downloading | loading | ready | error
+	Provider  string `json:"provider"`
+	Model     string `json:"model"`
+	ModelName string `json:"model_name"`
+	Dim       int    `json:"dim"`
+	// TruncateDim 生效的维度截断（0 = 不截断）。Dim 是截断后的实际维度。
+	TruncateDim  int       `json:"truncate_dim"`
 	Pooling      string    `json:"pooling"`
 	Quant        string    `json:"quant"` // off | int8-model | int8-mixed | int8-local | int4-local
 	Threads      int       `json:"threads"`
