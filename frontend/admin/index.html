@@ -823,7 +823,7 @@ tbody tr:last-child td{border-bottom:none}
                     </td>
                     <td class="mono" style="font-size:11.5px;line-height:1.35">{{ n.embedding.model_name || n.embedding.model || '—' }}</td>
                     <td><span class="badge" :class="n.embedding.quant&&n.embedding.quant!=='off'?'ok':'gray'">{{ quantText(n.embedding.quant) }}</span></td>
-                    <td class="mono">{{ n.embedding.dim || '—' }}</td>
+                    <td class="mono">{{ n.embedding.dim || '—' }}<span v-if="n.embedding.truncate_dim" class="badge gray" style="margin-left:4px" :title="'维度截断：只保留前 '+n.embedding.truncate_dim+' 维'">截{{ n.embedding.truncate_dim }}</span></td>
                     <td class="mono">{{ n.embedding.threads || '—' }}</td>
                     <td><span class="badge" :class="embStateClass(n.embedding.state)">{{ embStateText(n.embedding.state) }}</span></td>
                     <td class="muted" style="font-size:12px;max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
@@ -985,7 +985,13 @@ tbody tr:last-child td{border-bottom:none}
                     <input class="input" type="number" v-model.number="config.embedding.timeout_sec"></div>
                   <div class="field" style="width:120px"><label>批大小</label>
                     <input class="input" type="number" v-model.number="config.embedding.batch_size"></div>
+                  <div class="field" style="width:130px"><label>维度截断</label>
+                    <input class="input" type="number" min="0" v-model.number="config.embedding.truncate_dim" placeholder="0 = 不截断"></div>
                 </div>
+                <p class="muted" style="font-size:12px;margin:2px 0 0">
+                  {{ isEN() ? 'Truncate keeps only the first N dims of the vector and re-normalizes: storage and cosine cost drop in half (e.g. 128 for a 256-dim model). 0 disables. Changing it after indexing requires a vector rebuild/re-backfill.'
+                           : '维度截断：只保留向量前 N 维并重新归一化，入库与检索成本减半（256 维模型可设 128）；0 = 不截断。入库后修改需重建向量索引或补齐历史向量。' }}
+                </p>
                 <p class="muted" style="font-size:12px;margin:2px 0 0">
                   {{ isEN() ? 'The shared config accepts OpenAI-compatible endpoints only (one credential reused by all nodes). Local model files, thread count and quantization are machine-bound, so they must be set in each node\'s own settings. Active now:'
                            : '共用配置只能填 OpenAI 兼容服务（多节点复用同一份接口凭证）；本地部署的模型文件、线程数与量化档位跟机器绑定，必须到各节点的「独立配置」里选择。当前生效：' }}
@@ -1156,6 +1162,9 @@ tbody tr:last-child td{border-bottom:none}
                 <option v-for="q in quantModes" :key="q.id" :value="q.id">{{ quantName(q.id) }}</option>
               </select>
             </div>
+            <div class="field" style="width:130px"><label>维度截断</label>
+              <input class="input" type="number" min="0" v-model.number="nodeCfgForm.embTruncate" placeholder="留空继承全局">
+            </div>
           </div>
           <p class="muted" style="font-size:11.5px;margin:2px 0 6px">{{ quantDesc(nodeCfgForm.embQuantize) }}
             {{ isEN() ? 'Quantization is applied at deploy time: weights shipped with the model are preferred when the tier matches, otherwise the node converts locally. Dimensions stay unchanged; re-backfill after switching tiers.'
@@ -1177,6 +1186,8 @@ tbody tr:last-child td{border-bottom:none}
               <input class="input" v-model="nodeCfgForm.embModel" placeholder="text-embedding-3-small"></div>
             <div class="field" style="width:110px"><label>维度</label>
               <input class="input" type="number" v-model.number="nodeCfgForm.embDim" placeholder="1536"></div>
+            <div class="field" style="width:130px"><label>维度截断</label>
+              <input class="input" type="number" min="0" v-model.number="nodeCfgForm.embTruncate" placeholder="留空继承全局"></div>
           </div>
           <div class="field"><label>API 密钥（留空沿用已保存）</label>
             <input class="input" type="password" v-model="nodeCfgForm.embApiKey" :placeholder="nodeCfgEmbGlobal.api_key_set?'已配置，留空不修改':'未配置'"></div>
@@ -1929,7 +1940,7 @@ createApp({
       mode:'', proxy_group:'', headersText:'',
       embMode:'inherit', embProvider:'local', embModel:'awaembedding-v1-flash', embThreads:null,
       embBaseUrl:'', embApiKey:'', embDim:null, embAutoDownload:true,
-      shard_docs:null, embQuantize:'int8'});
+      shard_docs:null, embQuantize:'int8', embTruncate:null});
     const rules = ref([]);
     const ruleQuery = ref('');
     const assignments = ref([]);
@@ -2283,6 +2294,7 @@ createApp({
           nodeCfgForm.embModel = eo.model || (nodeCfgModels.value[0] && nodeCfgModels.value[0].spec.id) || '';
           nodeCfgForm.embThreads = eo.threads ?? null;
           nodeCfgForm.embQuantize = eo.quantize || 'int8';
+          nodeCfgForm.embTruncate = eo.truncate_dim ?? null;
           nodeCfgForm.embAutoDownload = eo.auto_download !== false;
           nodeCfgForm.embBaseUrl = eo.base_url || '';
           nodeCfgForm.embDim = eo.dim ?? null;
@@ -2293,6 +2305,7 @@ createApp({
           nodeCfgForm.embModel = d.embedding_global.model || '';
           nodeCfgForm.embThreads = null;
           nodeCfgForm.embQuantize = 'int8';
+          nodeCfgForm.embTruncate = null;
           nodeCfgForm.embAutoDownload = true;
           nodeCfgForm.embBaseUrl = d.embedding_global.base_url || '';
           nodeCfgForm.embDim = null;
@@ -2312,6 +2325,8 @@ createApp({
       if(nodeCfgForm.embMode==='custom'){
         const e = {enabled:true, provider:nodeCfgForm.embProvider, auto_download:!!nodeCfgForm.embAutoDownload,
           quantize: nodeCfgForm.embQuantize || 'int8'};
+        if(nodeCfgForm.embTruncate!==null && nodeCfgForm.embTruncate!==undefined && nodeCfgForm.embTruncate!=='')
+          e.truncate_dim = Number(nodeCfgForm.embTruncate);
         if(nodeCfgForm.embModel) e.model = nodeCfgForm.embModel;
         if(nodeCfgForm.embThreads) e.threads = Number(nodeCfgForm.embThreads);
         if(nodeCfgForm.embProvider==='openai'){

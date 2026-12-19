@@ -811,8 +811,9 @@ func publicEmbedding(e config.EmbeddingConfig) map[string]interface{} {
 		"models_dir": e.ModelsDir, "endpoint": e.Endpoint,
 		"auto_download": e.AutoDownload, "auto_backfill": e.AutoBackfill,
 		"batch_size": e.BatchSize, "timeout_sec": e.Timeout,
-		"quantize":    e.Quantize,
-		"api_key_set": e.APIKey != "",
+		"quantize":     e.Quantize,
+		"truncate_dim": e.TruncateDim,
+		"api_key_set":  e.APIKey != "",
 	}
 }
 
