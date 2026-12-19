@@ -170,11 +170,11 @@ embedding:
   # openai：接口地址 / 密钥 / 模型名 / 维度
   base_url: "https://api.openai.com/v1"
   api_key: ""
-  model: "awaembedding-v1-flash"
+  model: "awaembedding-v1-flash-1217"
   dim: 256
   timeout_sec: 20
-  # local：内置模型目录五个，顺序固定（第一个为主推）
-  #   awaembedding-v1-flash（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）
+  # local：内置模型目录六个，顺序固定（第一个为主推，最后为旧版）
+  #   awaembedding-v1-flash-1217（256）/ bge-zh-small（512）/ bge-zh-base（768）/ m3e（512）/ m3e-base（768）/ awaembedding-v1-flash（256，旧版）
   models_dir: data/models
   threads: 8              # 0 = GOMAXPROCS
   endpoint: auto          # auto（先官方后镜像）| official | mirror

@@ -33,14 +33,14 @@ type ModelSpec struct {
 // Catalog 内置模型。顺序固定，第一个是主推模型（awa）。
 var Catalog = []ModelSpec{
 	{
-		ID: "awaembedding-v1-flash", Name: "awaembedding-v1-flash",
-		Repo: "imgjx/awaembedding-v1-flash", URL: "https://huggingface.co/imgjx/awaembedding-v1-flash",
+		ID: "awaembedding-v1-flash-1217", Name: "awaembedding-v1-flash-1217",
+		Repo: "imgjx/awaembedding-v1-flash-1217", URL: "https://huggingface.co/imgjx/awaembedding-v1-flash-1217",
 		Arch: "awa", Dim: 256, Pooling: "mean",
 		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
 		SizeMB:    48,
 		Languages: []string{"zh"},
-		Desc:      "12M 参数的中文向量模型，CPU 上最快，256 维，适合本地实时检索与大库容量。",
-		DescEN:    "12M-parameter Chinese embedding model. Fastest on CPU, 256-dim, built for real-time local retrieval.",
+		Desc:      "快。256 维，CPU 上最快。",
+		DescEN:    "Fast. 256-dim, fastest on CPU.",
 	},
 	{
 		ID: "bge-zh-small", Name: "bge-small-zh-v1.5",
@@ -85,6 +85,16 @@ var Catalog = []ModelSpec{
 		Desc:      "M3E 中文 base 模型，12 层 768 维，长文本语义更丰富。",
 		DescEN:    "M3E base Chinese model, 12 layers / 768-dim; richer semantics on long text.",
 	},
+	{
+		ID: "awaembedding-v1-flash", Name: "awaembedding-v1-flash",
+		Repo: "imgjx/awaembedding-v1-flash", URL: "https://huggingface.co/imgjx/awaembedding-v1-flash",
+		Arch: "awa", Dim: 256, Pooling: "mean",
+		Files:     []string{"model.pt", "tokenizer.json", "README.md"},
+		SizeMB:    48,
+		Languages: []string{"zh"},
+		Desc:      "快（旧版）。256 维，已被 v1-flash-1217 取代。",
+		DescEN:    "Fast (legacy). 256-dim, superseded by v1-flash-1217.",
+	},
 }
 
 // ResolveModel 按 ID / 别名（不区分大小写、忽略连字符）查内置模型。
@@ -101,7 +111,7 @@ func ResolveModel(id string) *ModelSpec {
 	}
 	// 常见别名
 	switch norm(id) {
-	case "awa", "awaembeddingv1flash", "flash":
+	case "awa", "awaembeddingv1flash1217", "flash", "flash1217", "1217":
 		return &Catalog[0]
 	case "bge", "bgezh", "bgesmall", "bgezhsmall", "bgesmallzhv15":
 		return &Catalog[1]
@@ -111,6 +121,8 @@ func ResolveModel(id string) *ModelSpec {
 		return &Catalog[3]
 	case "m3ebase":
 		return &Catalog[4]
+	case "awaembeddingv1flash", "flashv1", "oldflash":
+		return &Catalog[5]
 	}
 	for i := range Catalog {
 		if norm(Catalog[i].ID) == norm(id) || norm(Catalog[i].Name) == norm(id) {
