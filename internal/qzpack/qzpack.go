@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,14 +57,19 @@ type Writer struct {
 }
 
 // OpenWriter 创建写入器。blockSize 是目标块字节数，<=0 取默认 4096。
+// 临时文件以独占方式创建（不跟随符号链接）；同名残留时换序号重试。
 func OpenWriter(path string, blockSize int) (*Writer, error) {
 	if !validPath(path) {
 		return nil, errors.New("qzpack: 非法文件路径")
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
-	cp := C.CString(tmp)
-	defer C.free(unsafe.Pointer(cp))
-	w := C.qzpack_writer_open(cp, C.int(blockSize))
+	var w *C.qzpack_writer
+	var tmp string
+	for attempt := 0; attempt < 8 && w == nil; attempt++ {
+		tmp = fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
+		cp := C.CString(tmp)
+		w = C.qzpack_writer_open(cp, C.int(blockSize))
+		C.free(unsafe.Pointer(cp))
+	}
 	if w == nil {
 		return nil, fmt.Errorf("qzpack: 无法创建文件 %q", path)
 	}
@@ -72,11 +78,17 @@ func OpenWriter(path string, blockSize int) (*Writer, error) {
 
 // Add 追加一条记录；key 必须大于上一条的 key。
 func (w *Writer) Add(key, val []byte) error {
+	if w == nil {
+		return errors.New("qzpack: writer 为空")
+	}
 	if w.closed || w.finished {
 		return errors.New("qzpack: writer 已关闭")
 	}
 	if len(key) == 0 {
 		return errors.New("qzpack: key 不能为空")
+	}
+	if len(key) > math.MaxInt32 || len(val) > math.MaxInt32 {
+		return errors.New("qzpack: key 或 value 超过 2GiB 上限")
 	}
 	if w.last != nil && string(key) <= string(w.last) {
 		return errors.New("qzpack: key 必须严格递增")
@@ -102,6 +114,9 @@ func (w *Writer) Add(key, val []byte) error {
 
 // Finish 写完索引、Bloom 与 footer，落盘后原子替换到目标路径。
 func (w *Writer) Finish() error {
+	if w == nil {
+		return errors.New("qzpack: writer 为空")
+	}
 	if w.closed {
 		return errors.New("qzpack: writer 已关闭")
 	}
@@ -194,9 +209,20 @@ func keyPtr(key []byte) unsafe.Pointer {
 	return unsafe.Pointer(&key[0])
 }
 
-// Count 文件内记录数；Size 文件字节数。
-func (r *Reader) Count() int64 { return r.count }
-func (r *Reader) Size() int64  { return r.size }
+// Count 文件内记录数；Size 文件字节数。nil reader 返回 0。
+func (r *Reader) Count() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.count
+}
+
+func (r *Reader) Size() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.size
+}
 
 // BloomMaybe 仅 Bloom 过滤判断（调试/统计用），true 表示「可能存在」。
 func (r *Reader) BloomMaybe(key []byte) bool {
@@ -218,6 +244,9 @@ func (r *Reader) Get(key []byte) ([]byte, bool, error) {
 	}
 	if len(key) == 0 {
 		return nil, false, nil
+	}
+	if len(key) > math.MaxInt32 {
+		return nil, false, errors.New("qzpack: key 超过 2GiB 上限")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -250,14 +279,20 @@ func (r *Reader) Scan(start, end []byte, limit int) ([]Entry, error) {
 	if r == nil {
 		return nil, errors.New("qzpack: reader 为空")
 	}
-	// 非 nil 的空 end 表示上界为空串：所有非空 key 都 >= ""，区间为空。
-	if end != nil && len(end) == 0 {
-		return nil, nil
+	if len(start) > math.MaxInt32 || len(end) > math.MaxInt32 {
+		return nil, errors.New("qzpack: 扫描边界超过 2GiB 上限")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, errors.New("qzpack: reader 已关闭")
+	}
+	// 非 nil 的空 end 表示上界为空串：所有非空 key 都 >= ""，区间为空。
+	if end != nil && len(end) == 0 {
+		return nil, nil
+	}
+	if limit > math.MaxInt32 {
+		limit = math.MaxInt32 // 防 C.int 截断成负数后被当作“不限”
 	}
 	var sp, ep unsafe.Pointer
 	if len(start) > 0 {
@@ -278,27 +313,31 @@ func (r *Reader) Scan(start, end []byte, limit int) ([]Entry, error) {
 	if n == 0 || out == nil {
 		return nil, nil
 	}
+	if outlen <= 0 {
+		C.qzpack_free(out)
+		return nil, errors.New("qzpack: 扫描结果编码损坏")
+	}
 	defer C.qzpack_free(out)
 	buf := C.GoBytes(out, outlen)
 	entries := make([]Entry, 0, int(n))
 	pos := 0
 	for len(entries) < int(n) {
-		if pos+4 > len(buf) {
+		if len(buf)-pos < 4 {
 			return nil, errors.New("qzpack: 扫描结果编码损坏")
 		}
 		kl := int(binary.LittleEndian.Uint32(buf[pos:]))
 		pos += 4
-		if kl < 0 || pos+kl > len(buf) {
+		if kl < 0 || kl > len(buf)-pos {
 			return nil, errors.New("qzpack: 扫描结果编码损坏")
 		}
 		key := append([]byte(nil), buf[pos:pos+kl]...)
 		pos += kl
-		if pos+4 > len(buf) {
+		if len(buf)-pos < 4 {
 			return nil, errors.New("qzpack: 扫描结果编码损坏")
 		}
 		vl := int(binary.LittleEndian.Uint32(buf[pos:]))
 		pos += 4
-		if vl < 0 || pos+vl > len(buf) {
+		if vl < 0 || vl > len(buf)-pos {
 			return nil, errors.New("qzpack: 扫描结果编码损坏")
 		}
 		val := append([]byte(nil), buf[pos:pos+vl]...)

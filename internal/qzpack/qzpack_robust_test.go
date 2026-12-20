@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // ---------- 测试用 CRC32C 与原始文件构造器 ----------
@@ -950,5 +953,150 @@ func BenchmarkGetRandom(b *testing.B) {
 		if _, ok, err := r.Get(entries[idx].Key); err != nil || !ok {
 			b.Fatalf("get: ok=%v err=%v", ok, err)
 		}
+	}
+}
+
+// ---------- 第一轮加固：Bloom 长度 / 块间边界 / 计数一致性 ----------
+
+func TestForgedBloomLengthRejected(t *testing.T) {
+	// keyCount=1 时写端 Bloom 恒为 8 字节；伪造 16 字节位图（CRC 正确）必须拒绝
+	payload := encodeRecs([]Entry{{Key: []byte("a"), Value: []byte("1")}})
+	data := buildRaw(rawSpec{
+		payloads:  [][]byte{payload},
+		firstKeys: [][]byte{[]byte("a")},
+		bloomBits: make([]byte, 16),
+	})
+	if _, err := Open(writeRaw(t, data)); err == nil {
+		t.Fatal("Bloom 长度与 keyCount 不符应拒绝")
+	}
+	// 零长度 Bloom（CRC 正确）也应拒绝
+	data = buildRaw(rawSpec{
+		payloads:  [][]byte{payload},
+		firstKeys: [][]byte{[]byte("a")},
+		bloomBits: []byte{},
+	})
+	if _, err := Open(writeRaw(t, data)); err == nil {
+		t.Fatal("空 Bloom 应拒绝")
+	}
+}
+
+func TestBlockCrossBoundaryOrderRejected(t *testing.T) {
+	// 索引 b < c 合法，但第一块内部包含 z（越过下一块首 key c）：读取必须报错
+	data := buildRaw(rawSpec{
+		payloads: [][]byte{
+			encodeRecs([]Entry{{Key: []byte("b"), Value: []byte("1")}, {Key: []byte("z"), Value: []byte("2")}}),
+			encodeRecs([]Entry{{Key: []byte("c"), Value: []byte("3")}}),
+		},
+		firstKeys: [][]byte{[]byte("b"), []byte("c")},
+		bloomKeys: [][]byte{[]byte("b"), []byte("z"), []byte("c")},
+	})
+	r, err := Open(writeRaw(t, data))
+	if err != nil {
+		return // Open 阶段拒绝也可以
+	}
+	defer r.Close()
+	// 定位到第一块的点查会触发边界校验并报错（惰性解码，未加载的块无法提前发现）
+	if _, _, err := r.Get([]byte("b")); err == nil {
+		t.Fatal("跨块逆序数据 Get 应报错")
+	}
+	if _, err := r.Scan(nil, nil, 0); err == nil {
+		t.Fatal("跨块逆序数据 Scan 应报错")
+	}
+}
+
+func TestForgedKeyCountRejected(t *testing.T) {
+	payload := encodeRecs([]Entry{{Key: []byte("a"), Value: []byte("1")}})
+	// 1 块但 keyCount=0：每块至少 1 条，应拒绝
+	if _, err := Open(writeRaw(t, buildRaw(rawSpec{
+		payloads:     [][]byte{payload},
+		firstKeys:    [][]byte{[]byte("a")},
+		footerKeyCnt: ptrU64(0),
+	}))); err == nil {
+		t.Fatal("keyCount < blockCount 应拒绝")
+	}
+	// 超过写端 2^30 上限
+	if _, err := Open(writeRaw(t, buildRaw(rawSpec{
+		payloads:     [][]byte{payload},
+		firstKeys:    [][]byte{[]byte("a")},
+		footerKeyCnt: ptrU64(1<<30 + 1),
+	}))); err == nil {
+		t.Fatal("keyCount 超过写端上限应拒绝")
+	}
+}
+
+func ptrU64(v uint64) *uint64 { return &v }
+
+func TestWriterNilSafe(t *testing.T) {
+	var w *Writer
+	if err := w.Add([]byte("a"), []byte("b")); err == nil {
+		t.Fatal("nil Writer.Add 应报错")
+	}
+	if err := w.Finish(); err == nil {
+		t.Fatal("nil Writer.Finish 应报错")
+	}
+	w.Close()
+}
+
+// ---------- 第二轮加固：cgo 边界 / 特殊文件 / 关闭后语义 ----------
+
+func TestClosedReaderScanAndNilCount(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.qzp")
+	if err := WriteFile(p, []Entry{{Key: []byte("a"), Value: []byte("1")}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if _, err := r.Scan(nil, []byte{}, 0); err == nil {
+		t.Fatal("已关闭 reader 的空上界 Scan 应报错")
+	}
+	if _, _, err := r.Get([]byte("a")); err == nil {
+		t.Fatal("已关闭 reader Get 应报错")
+	}
+	var nilR *Reader
+	if nilR.Count() != 0 || nilR.Size() != 0 {
+		t.Fatal("nil Reader Count/Size 应为 0")
+	}
+}
+
+func TestScanLimitOverflowSafe(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "lim.qzp")
+	var es []Entry
+	for i := 0; i < 5; i++ {
+		es = append(es, Entry{Key: []byte(fmt.Sprintf("k%d", i)), Value: []byte("v")})
+	}
+	if err := WriteFile(p, es, 0); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := r.Scan(nil, nil, math.MaxInt32+7) // 不得截断成负数变成“不限”
+	if err != nil || len(got) != 5 {
+		t.Fatalf("huge limit: n=%d err=%v", len(got), err)
+	}
+}
+
+func TestNonRegularFileRejectedFast(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fifo.qzp")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := Open(fifo)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO 应被拒绝")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open FIFO 阻塞（应 O_NONBLOCK + 普通文件校验）")
 	}
 }

@@ -17,15 +17,24 @@ extern "C" {
  *              块内 key 按字典序，前缀压缩；块目标大小默认 4KB。
  *   [索引块]   = uint32 len | uint32 crc32c | payload
  *              payload = varint count + 逐块 (varint klen, 首 key, varint offDelta, varint len)
- *   [Bloom]    = uint32 len | uint32 crc32c | 位图（每 key 10 bit / 7 路）
+ *   [Bloom]    = uint32 len | uint32 crc32c | 位图（每 key 10 bit / 7 路，长度由 keyCount 唯一决定）
  *   [Footer]   68 字节固定尾：magic "QZPACK1\0" + 版本 + 计数 + 各段偏移/长度/校验 + 尾部 crc
  *
  * 读取端 mmap 整个文件：footer 校验 → 索引常驻内存 → 点查先过 Bloom，
  * 再在索引上二分，定位唯一数据块；范围扫描按索引顺序顺序读块。
  *
+ * 打开时校验（不可信输入）：
+ *   - 只接受普通文件（拒绝目录/FIFO/设备等，且 O_NONBLOCK 防打开阻塞）；
+ *   - Footer 魔数/版本/flags/CRC；keyCount ≤ 2^30 且与块数关系合法；
+ *   - 索引帧 CRC、计数与索引条目一一对应、索引 key 严格递增、块表从 0
+ *     连续无缝覆盖到索引起点；Bloom 帧 CRC、位置与长度（由 keyCount 决定）。
+ * 块内容惰性校验（首次读取该块时）：帧长/CRC、前缀压缩解码边界、块内 key
+ * 严格递增、首 key 与索引一致、尾 key 严格小于下一块首 key（全文件有序）。
+ *   任何校验失败返回错误（fail-closed），不返回截断或乱序的结果。
+ *
  * 契约与限制：
- *   - 文件不可变。读端 mmap 期间不要原地改写/截断文件；更新请写新文件后
- *     rename 原子替换（Go 封装 OpenWriter/Finish 已如此实现）。
+ *   - 文件不可变。读端 mmap 期间不要原地改写/截断文件（否则可能 SIGBUS）；
+ *     更新请写新文件后 rename 原子替换（Go 封装 OpenWriter/Finish 已如此实现）。
  *   - 线程安全：qzpack_open/close 与读端 reader 的 get/scan 会更新内部块缓存，
  *     同一个 reader 多线程并发调用需调用方加锁（Go 的 Reader 已内置锁）；
  *     bloom_maybe 只读。写端 writer 非线程安全。

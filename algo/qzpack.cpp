@@ -139,7 +139,9 @@ bool decodeBlock(const uint8_t* p, size_t n, std::vector<std::pair<std::string, 
   size_t pos = 0;
   uint64_t cnt = 0;
   if (!getVarint(p, n, pos, cnt)) return false;
-  if (cnt > n) return false; // 每条至少 3 字节；防异常计数空转
+  // 每条记录至少 3 个 varint 字节（shared/slen/vlen），先按剩余字节收紧上限，
+  // 防伪造巨量 count 空转与内存放大
+  if (cnt > (uint64_t)(n - pos) / 3) return false;
   out.clear();
   out.reserve((size_t)std::min<uint64_t>(cnt, 4096));
   std::string prev;
@@ -253,6 +255,8 @@ struct qzpack_reader {
     std::vector<std::pair<std::string, std::string>> recs;
     if (!decodeBlock(payload, payloadLen, recs)) return false;
     if (recs.empty() || recs.front().first != ref.firstKey) return false; // 与索引不一致视为损坏
+    // 块间边界：本块最大 key 必须严格小于下一块首 key，保证全文件有序
+    if (idx + 1 < index.size() && !(recs.back().first < index[idx + 1].firstKey)) return false;
     cachedRecs.swap(recs);
     cachedBlockIdx = idx;
     blockCached = true;
@@ -270,8 +274,22 @@ qzpack_writer* qzpack_writer_open(const char* path, int block_target) {
     if (!w) return nullptr;
     w->path = path;
     w->blockTarget = block_target > 0 ? block_target : 4096;
-    w->fp = fopen(path, "wb");
+    // 临时文件独占创建 + 不跟随符号链接 + CLOEXEC：防止符号链接攻击与 fd 泄漏给子进程
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = ::open(path, flags, 0644);
+    if (fd < 0) {
+      delete w;
+      return nullptr;
+    }
+    w->fp = fdopen(fd, "wb");
     if (!w->fp) {
+      ::close(fd);
       delete w;
       return nullptr;
     }
@@ -435,7 +453,14 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
     setErr("empty path");
     return nullptr;
   }
-  int fd = ::open(path, O_RDONLY);
+  int oflags = O_RDONLY;
+#ifdef O_CLOEXEC
+  oflags |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+  oflags |= O_NONBLOCK; // 防 FIFO 等特殊文件阻塞 open；普通文件无影响
+#endif
+  int fd = ::open(path, oflags);
   if (fd < 0) {
     setErr("open failed");
     return nullptr;
@@ -444,6 +469,11 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
   if (fstat(fd, &st) != 0) {
     ::close(fd);
     setErr("stat failed");
+    return nullptr;
+  }
+  if (!S_ISREG(st.st_mode)) { // 只接受普通文件：拒绝目录/FIFO/设备等
+    ::close(fd);
+    setErr("not a regular file");
     return nullptr;
   }
   if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)kFooterSize) {
@@ -492,6 +522,14 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
     uint32_t bloomLen = getU32(ft + 56);
     uint32_t bloomCrc = getU32(ft + 60);
 
+    // 计数与写端上限、块数关系一致性（防伪造 footer 统计）
+    if (r->keyCount > (1ULL << 30)) return bad("bad key count"); // 写端上限 2^30 keys
+    if (blockCount == 0) {
+      if (r->keyCount != 0) return bad("bad key count");
+    } else if (r->keyCount < blockCount) {
+      return bad("bad key count"); // 每块至少 1 条记录
+    }
+
     if (!frameFits(indexOff, indexLen, limit)) return bad("index out of range");
     const uint8_t* idxp = r->map + indexOff;
     if (getU32(idxp) != indexLen || crc32c(idxp + 8, indexLen) != indexCrc)
@@ -534,21 +572,23 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
     if (pos != indexLen) return bad("index trailing bytes");
     if (prevEnd != indexOff) return bad("bad block layout");
 
-    if (bloomLen > 0) {
-      if (!frameFits(bloomOff, bloomLen, limit)) return bad("bloom out of range");
-      // v1 布局固定：数据块 | 索引块 | Bloom | Footer，且紧密排列无空洞
-      if (bloomOff != indexEnd) return bad("bad bloom layout");
-      if (indexEnd + 8 + (uint64_t)bloomLen != limit) return bad("bad bloom layout");
-      const uint8_t* bp = r->map + bloomOff;
-      if (getU32(bp) != bloomLen || crc32c(bp + 8, bloomLen) != bloomCrc)
-        return bad("bloom crc mismatch");
-      r->bloom = bp;
-      r->bloomLen = bloomLen;
-      r->bloomBits = bp + 8;
-      r->bloomBitsLen = bloomLen;
-    } else {
-      if (indexEnd != limit) return bad("bad bloom layout");
-    }
+    // v1 布局固定：数据块 | 索引块 | Bloom | Footer，且紧密排列无空洞。
+    // Bloom 位图长度由 keyCount 唯一决定（每 key 10 bit，至少 64 bit，对齐字节），
+    // 不符即拒绝：否则伪造/损坏的位图会造成点查静默漏数据（假阴性）。
+    uint64_t expectNbits = std::max<uint64_t>(64, r->keyCount * (uint64_t)kBloomBitsPerKey);
+    expectNbits = ((expectNbits + 7) / 8) * 8;
+    uint64_t expectBloomLen = expectNbits / 8;
+    if ((uint64_t)bloomLen != expectBloomLen) return bad("bad bloom length");
+    if (!frameFits(bloomOff, bloomLen, limit)) return bad("bloom out of range");
+    if (bloomOff != indexEnd) return bad("bad bloom layout");
+    if (indexEnd + 8 + (uint64_t)bloomLen != limit) return bad("bad bloom layout");
+    const uint8_t* bp = r->map + bloomOff;
+    if (getU32(bp) != bloomLen || crc32c(bp + 8, bloomLen) != bloomCrc)
+      return bad("bloom crc mismatch");
+    r->bloom = bp;
+    r->bloomLen = bloomLen;
+    r->bloomBits = bp + 8;
+    r->bloomBitsLen = bloomLen;
     return r;
   } catch (...) {
     if (r) {
