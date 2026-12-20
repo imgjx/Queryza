@@ -1,0 +1,247 @@
+package qzcache
+
+import (
+	"encoding/binary"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestSetGetDelTTL(t *testing.T) {
+	c := New(0, 0)
+	if c == nil {
+		t.Fatal("New 返回 nil")
+	}
+	defer c.Close()
+
+	if err := c.Set([]byte("k"), []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	v, ok, err := c.Get([]byte("k"))
+	if err != nil || !ok || string(v) != "v" {
+		t.Fatalf("get: %q %v %v", v, ok, err)
+	}
+	// 覆盖 + 空值
+	if err := c.Set([]byte("k"), []byte{}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	v, ok, err = c.Get([]byte("k"))
+	if err != nil || !ok || len(v) != 0 {
+		t.Fatalf("empty value: %q %v %v", v, ok, err)
+	}
+	// 删除
+	if err := c.Del([]byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := c.Get([]byte("k")); ok {
+		t.Fatal("删除后仍命中")
+	}
+	// TTL 过期
+	if err := c.Set([]byte("e"), []byte("x"), 60*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := c.Get([]byte("e")); !ok {
+		t.Fatal("未过期应命中")
+	}
+	time.Sleep(90 * time.Millisecond)
+	if _, ok, _ := c.Get([]byte("e")); ok {
+		t.Fatal("过期后仍命中")
+	}
+	// 亚毫秒 TTL 不能退化为永不过期
+	if err := c.Set([]byte("sub"), []byte("x"), 500*time.Microsecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, ok, _ := c.Get([]byte("sub")); ok {
+		t.Fatal("亚毫秒 TTL 应约 1ms 后过期")
+	}
+	// 非法参数
+	if err := c.Set(nil, []byte("v"), 0); err == nil {
+		t.Fatal("空 key 应报错")
+	}
+	if _, ok, err := c.Get(nil); ok || err != nil {
+		t.Fatalf("空 key get 应 miss: %v %v", ok, err)
+	}
+}
+
+func TestIncrSemantics(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	if n := c.Incr([]byte("cnt"), 80*time.Millisecond); n != 1 {
+		t.Fatalf("首次应为 1，实际 %d", n)
+	}
+	if n := c.Incr([]byte("cnt"), 0); n != 2 {
+		t.Fatalf("第二次应为 2，实际 %d", n)
+	}
+	// 值以 8 字节小端整数存储，与 store 层 encodeCount 一致
+	v, ok, err := c.Get([]byte("cnt"))
+	if err != nil || !ok || len(v) != 8 || int64(binary.LittleEndian.Uint64(v)) != 2 {
+		t.Fatalf("计数存储格式异常: %v %v %v", v, ok, err)
+	}
+	time.Sleep(110 * time.Millisecond)
+	if n := c.Incr([]byte("cnt"), 0); n != 1 {
+		t.Fatalf("过期后应重置为 1，实际 %d", n)
+	}
+}
+
+func TestZSet(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	if err := c.ZAdd([]byte("z"), []byte("a"), 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.ZAdd([]byte("z"), []byte("b"), 2)
+	_ = c.ZAdd([]byte("z"), []byte("c"), 3)
+	_ = c.ZAdd([]byte("z"), []byte("b"), 5) // 覆盖
+	if s := c.ZIncr([]byte("z"), []byte("a"), 2.5); s != 3.5 {
+		t.Fatalf("zincr=%.2f", s)
+	}
+	if s := c.ZIncr([]byte("z"), []byte("d"), 1); s != 1 {
+		t.Fatalf("zincr new=%.2f", s)
+	}
+	items, err := c.ZRevAll([]byte("z"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Scored{{"b", 5}, {"a", 3.5}, {"c", 3}, {"d", 1}}
+	if len(items) != len(want) {
+		t.Fatalf("items=%+v", items)
+	}
+	for i := range want {
+		if items[i] != want[i] {
+			t.Fatalf("idx %d got %+v want %+v", i, items[i], want[i])
+		}
+	}
+	// n 截断
+	top2, err := c.ZRevAll([]byte("z"), 2)
+	if err != nil || len(top2) != 2 || top2[0].Member != "b" || top2[1].Member != "a" {
+		t.Fatalf("top2=%+v err=%v", top2, err)
+	}
+	// 同分按 member 升序
+	_ = c.ZAdd([]byte("tie"), []byte("y"), 1)
+	_ = c.ZAdd([]byte("tie"), []byte("x"), 1)
+	tie, _ := c.ZRevAll([]byte("tie"), 0)
+	if len(tie) != 2 || tie[0].Member != "x" || tie[1].Member != "y" {
+		t.Fatalf("tie order=%+v", tie)
+	}
+	// trim 保留最高分
+	if err := c.ZTrim([]byte("z"), 2); err != nil {
+		t.Fatal(err)
+	}
+	items, _ = c.ZRevAll([]byte("z"), 0)
+	if len(items) != 2 || items[0].Member != "b" || items[1].Member != "a" {
+		t.Fatalf("after trim=%+v", items)
+	}
+	if items, err := c.ZRevAll([]byte("nope"), 0); err != nil || len(items) != 0 {
+		t.Fatalf("missing zset=%+v %v", items, err)
+	}
+}
+
+func TestPrefixCountEvict(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	_ = c.Set([]byte("hotq:n1|a"), []byte("A"), time.Hour)
+	time.Sleep(3 * time.Millisecond)
+	_ = c.Set([]byte("hotq:n1|b"), []byte("B"), time.Hour)
+	time.Sleep(3 * time.Millisecond)
+	_ = c.Set([]byte("hotq:n1|c"), []byte("C"), time.Hour)
+	_ = c.Set([]byte("hotq:n2|x"), []byte("X"), time.Hour)
+	if n := c.CountPrefix([]byte("hotq:n1|")); n != 3 {
+		t.Fatalf("count=%d", n)
+	}
+	// 访问 a 使其成为最近使用，b 变最旧
+	if _, ok, _ := c.Get([]byte("hotq:n1|a")); !ok {
+		t.Fatal("a should hit")
+	}
+	if left := c.EvictPrefix([]byte("hotq:n1|"), 2); left != 2 {
+		t.Fatalf("evict left=%d", left)
+	}
+	if _, ok, _ := c.Get([]byte("hotq:n1|b")); ok {
+		t.Fatal("最久未访问的 b 应被淘汰")
+	}
+	if _, ok, _ := c.Get([]byte("hotq:n1|a")); !ok {
+		t.Fatal("a 应保留")
+	}
+	if _, ok, _ := c.Get([]byte("hotq:n1|c")); !ok {
+		t.Fatal("c 应保留")
+	}
+	if _, ok, _ := c.Get([]byte("hotq:n2|x")); !ok {
+		t.Fatal("其他前缀不应受影响")
+	}
+}
+
+func TestStatsEntriesClear(t *testing.T) {
+	c := New(16, 3)
+	defer c.Close()
+	if _, ok, _ := c.Get([]byte("miss")); ok {
+		t.Fatal("miss 应不命中")
+	}
+	_ = c.Set([]byte("k"), []byte("v"), 0)
+	_, _, _ = c.Get([]byte("k"))
+	h, m := c.Stats()
+	if h != 1 || m != 1 {
+		t.Fatalf("stats hits=%d misses=%d", h, m)
+	}
+	_ = c.ZAdd([]byte("z"), []byte("m"), 1)
+	if e := c.Entries(); e != 2 {
+		t.Fatalf("entries=%d", e)
+	}
+	c.Clear()
+	if c.Entries() != 0 {
+		t.Fatalf("clear 后 entries=%d", c.Entries())
+	}
+	if n := c.Incr([]byte("c"), 0); n != 1 {
+		t.Fatalf("clear 后计数应从 1 开始: %d", n)
+	}
+}
+
+func TestConcurrentAndClosed(t *testing.T) {
+	c := New(0, 0)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				k := []byte(fmt.Sprintf("k%d-%d", id, i%17))
+				_ = c.Set(k, []byte("v"), time.Minute)
+				_, _, _ = c.Get(k)
+				c.Incr([]byte("counter"), 0)
+				c.ZIncr([]byte("zb"), []byte("hot"), 1)
+				_, _ = c.ZRevAll([]byte("zb"), 5)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if n := c.Incr([]byte("counter"), 0); n != 8*300+1 {
+		t.Fatalf("并发计数丢失: %d", n)
+	}
+	items, _ := c.ZRevAll([]byte("zb"), 1)
+	if len(items) != 1 || items[0].Score != 8*300 {
+		t.Fatalf("并发 zset 丢失: %+v", items)
+	}
+	c.Close()
+	c.Close() // 幂等
+	if err := c.Set([]byte("k"), []byte("v"), 0); err == nil {
+		t.Fatal("关闭后 Set 应报错")
+	}
+	if _, _, err := c.Get([]byte("k")); err == nil {
+		t.Fatal("关闭后 Get 应报错")
+	}
+	if c.Incr([]byte("c"), 0) != 0 {
+		t.Fatal("关闭后 Incr 应返回 0")
+	}
+	if _, err := c.ZRevAll([]byte("z"), 1); err == nil {
+		t.Fatal("关闭后 ZRevAll 应报错")
+	}
+	// nil 安全
+	var nilc *Cache
+	nilc.Close()
+	if err := nilc.Set([]byte("a"), nil, 0); err == nil {
+		t.Fatal("nil cache 应报错")
+	}
+	if _, ok, err := nilc.Get([]byte("a")); ok || err == nil {
+		t.Fatal("nil cache Get 应报错")
+	}
+}

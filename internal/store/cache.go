@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -55,8 +57,9 @@ type CacheConfig struct {
 	PoolSize int
 }
 
-// OpenCache 按配置打开缓存。默认（engine 为空或 memory）用进程内实现，
-// 永远成功；redis 连不上时返回错误，由调用方决定是降级还是退出。
+// OpenCache 按配置打开缓存。默认（engine 为空或 memory）用进程内 map 实现，
+// 永远成功；qzcache 用自研 cgo 分片缓存（同样进程内，多分片低竞争）；
+// redis 连不上时返回错误，由调用方决定是降级还是退出。
 func OpenCache(c CacheConfig) (Cache, error) {
 	switch NormalizeCacheEngine(c.Engine) {
 	case "redis":
@@ -65,16 +68,25 @@ func OpenCache(c CacheConfig) (Cache, error) {
 			return nil, err
 		}
 		return rc, nil
+	case "qzcache":
+		qc := NewQZCache()
+		if qc.c == nil {
+			return nil, errors.New("cache: 初始化 qzcache 失败")
+		}
+		return qc, nil
 	default:
 		return NewMemCache(), nil
 	}
 }
 
 // NormalizeCacheEngine 归一化缓存引擎名，未知值一律回落到 memory。
+// 支持 memory / redis / qzcache（别名 custom、cgo、embedded）。
 func NormalizeCacheEngine(s string) string {
-	switch s {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "redis":
 		return "redis"
+	case "qzcache", "custom", "cgo", "embedded":
+		return "qzcache"
 	default:
 		return "memory"
 	}

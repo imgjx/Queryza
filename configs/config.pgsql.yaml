@@ -15,9 +15,11 @@ database:
   conn_max_lifetime_sec: 300
 
 # 缓存后端：默认进程内内存，不需要额外运维 Redis。
-# 多节点共享热缓存、或希望重启后热词不丢时，改成 engine: redis 并填 addr。
+#   memory  进程内 map（默认）
+#   qzcache 自研 cgo 分片缓存（同样进程内，多分片低竞争 + 条目 TTL + 前缀 LRU）
+#   redis   多节点共享热缓存、或希望重启后热词不丢时选它并填 addr
 cache:
-  engine: memory          # memory | redis
+  engine: memory          # memory | qzcache | redis
   addr: "127.0.0.1:6379"  # 仅 engine=redis 时生效
   password: ""
   db: 0

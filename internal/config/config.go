@@ -68,7 +68,7 @@ type BackupConfig struct {
 
 // CacheConfig 缓存后端选择。
 type CacheConfig struct {
-	// Engine memory（默认）| redis
+	// Engine memory（默认）| qzcache（自研 cgo 分片缓存）| redis
 	Engine   string `yaml:"engine"`
 	Addr     string `yaml:"addr"`
 	Password string `yaml:"password"`
