@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,6 +38,9 @@ type Fetcher struct {
 	uaOn   bool
 	uaPool []string
 	uaRR   uint64
+
+	hostMu     sync.RWMutex
+	hostPolicy func(string) bool
 
 	proxyMu       sync.RWMutex
 	proxies       []string
@@ -77,7 +81,7 @@ func NewFetcher(headers map[string]string, proxies []string, timeoutSec int, per
 		gateNext: map[string]time.Time{},
 	}
 	f.gateGapN.Store(int64(perDomainMS) * int64(time.Millisecond))
-	f.noProxyClient = &http.Client{Timeout: f.timeout, Transport: f.transport("")}
+	f.noProxyClient = f.newClient("")
 	return f
 }
 
@@ -155,8 +159,25 @@ func (f *Fetcher) transport(proxy string) *http.Transport {
 		if pu, err := url.Parse(proxy); err == nil {
 			t.Proxy = http.ProxyURL(pu)
 		}
+	} else {
+		// 直连：拨号前解析并拒绝内网/保留 IP（含 DNS rebinding 防护）
+		t.DialContext = safeDialContext()
 	}
 	return t
+}
+
+func (f *Fetcher) newClient(proxy string) *http.Client {
+	return &http.Client{
+		Timeout:   f.timeout,
+		Transport: f.transport(proxy),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 8 {
+				return errors.New("重定向次数过多")
+			}
+			// 重定向目标同样过协议/域名策略/公网地址校验，防止借跳转进入内网
+			return f.validateURLResolved(req.Context(), req.URL)
+		},
+	}
 }
 
 func (f *Fetcher) client(proxy string) *http.Client {
@@ -166,7 +187,7 @@ func (f *Fetcher) client(proxy string) *http.Client {
 	if v, ok := f.clients.Load(proxy); ok {
 		return v.(*http.Client)
 	}
-	c := &http.Client{Timeout: f.timeout, Transport: f.transport(proxy)}
+	c := f.newClient(proxy)
 	f.clients.Store(proxy, c)
 	return c
 }
@@ -248,6 +269,13 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 		return res
 	}
 
+	// 安全边界：只抓公网 http(s)；协议/域名策略/字面保留 IP 先静态拒绝
+	if err := f.validateURL(u); err != nil {
+		res.Err = err
+		res.DurationMS = int(time.Since(start).Milliseconds())
+		return res
+	}
+
 	// robots.txt 强制遵循（不可关闭）。放在限速之前：拉规则的同时拿到站点
 	// 声明的 Crawl-delay，本次请求就能按站点的要求等，而不是先冲一下再说。
 	if !f.allowed(ctx, u) {
@@ -265,6 +293,14 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 
 	proxy := f.pickProxy()
 	res.ViaProxy = proxy
+	if proxy != "" {
+		// 走代理时本机不直连目标，需在发请求前解析目标主机并确认全是公网地址
+		if err := f.validateURLResolved(ctx, u); err != nil {
+			res.Err = err
+			res.DurationMS = int(time.Since(start).Milliseconds())
+			return res
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		res.Err = err
@@ -340,6 +376,10 @@ func (f *Fetcher) loadRobots(ctx context.Context, scheme, host string) ([]robots
 		scheme = "https"
 	}
 	robotsURL := scheme + "://" + host + "/robots.txt"
+	ru, err := url.Parse(robotsURL)
+	if err != nil || f.validateURL(ru) != nil {
+		return nil, 0
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, robotsURL, nil)
 	if err != nil {
 		return nil, 0

@@ -259,12 +259,19 @@ func (m *Master) Enroll(token string) (string, string, error) {
 	if n == nil {
 		return "", "", errors.New("节点不存在")
 	}
+	// 原子占用一次性令牌，防止并发请求重复兑换同一枚令牌
+	res, err := m.db.Exec(`UPDATE node_tokens SET used=1 WHERE token=? AND used=0`, token)
+	if err != nil {
+		return "", "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", "", errors.New("加入令牌已被使用")
+	}
 	secret := n.Secret
 	if secret == "" {
 		secret = RandToken(24)
 		m.db.Exec(`UPDATE nodes SET secret=? WHERE node_id=?`, secret, nodeID)
 	}
-	m.db.Exec(`UPDATE node_tokens SET used=1 WHERE token=?`, token)
 	m.db.Exec(`UPDATE nodes SET enabled=1 WHERE node_id=?`, nodeID)
 	m.loadNodes()
 	return nodeID, secret, nil

@@ -171,7 +171,7 @@ func quantizeRows4(data []float32, rows, cols int) *QTensor {
 					x = -7
 				}
 				nib := byte(int8(x) + 8) // 0..15，8 表示 0
-				gi := lo + i            // 全局列下标：块起点是 64 的倍数，直接映射到打包字节
+				gi := lo + i             // 全局列下标：块起点是 64 的倍数，直接映射到打包字节
 				if gi%2 == 0 {
 					out[gi/2] = int8(nib)
 				} else {
@@ -404,10 +404,20 @@ func loadSafetensors(path string, out map[string]*Tensor) error {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].begin < items[j].begin })
 	dataStart := int64(8 + n)
+	dataSize := st.Size() - dataStart
+	if dataSize < 0 {
+		return errors.New("safetensors 头部超出文件长度")
+	}
 	for _, it := range items {
+		if it.begin < 0 || it.end < it.begin {
+			return fmt.Errorf("张量 %s 的 data_offsets 非法", it.name)
+		}
 		size := it.end - it.begin
-		if it.begin < 0 || size <= 0 {
+		if size == 0 {
 			continue
+		}
+		if it.end > dataSize || size > 1<<30 {
+			return fmt.Errorf("张量 %s 的数据区间非法", it.name)
 		}
 		buf := make([]byte, size)
 		if _, err := f.ReadAt(buf, dataStart+it.begin); err != nil {
@@ -510,7 +520,13 @@ type pickler struct {
 	cache  map[string][]float32
 }
 
-func loadTorch(path string) (map[string]*Tensor, map[string]interface{}, error) {
+func loadTorch(path string) (tensors map[string]*Tensor, cfg map[string]interface{}, err error) {
+	// 权重文件可能损坏或被替换：解析任意切片越界都转成错误，不能让进程 panic
+	defer func() {
+		if r := recover(); r != nil {
+			tensors, cfg, err = nil, nil, fmt.Errorf("权重文件解析失败: %v", r)
+		}
+	}()
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("打开权重文件: %w", err)
@@ -526,14 +542,20 @@ func loadTorch(path string) (map[string]*Tensor, map[string]interface{}, error) 
 	if pkl == nil {
 		return nil, nil, errors.New("不是合法的 PyTorch 权重文件（缺少 data.pkl）")
 	}
+	if pkl.UncompressedSize64 > 256<<20 {
+		return nil, nil, errors.New("data.pkl 体积超过上限")
+	}
 	rc, err := pkl.Open()
 	if err != nil {
 		return nil, nil, err
 	}
-	data, err := io.ReadAll(rc)
+	data, err := io.ReadAll(io.LimitReader(rc, (256<<20)+1))
 	rc.Close()
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(data) > 256<<20 {
+		return nil, nil, errors.New("data.pkl 体积超过上限")
 	}
 	p := &pickler{b: data, memo: map[int]interface{}{}, cache: map[string][]float32{}, zr: zr}
 	if i := strings.LastIndex(pkl.Name, "/"); i > 0 {
@@ -547,8 +569,8 @@ func loadTorch(path string) (map[string]*Tensor, map[string]interface{}, error) 
 	if !ok {
 		return nil, nil, errors.New("权重文件顶层不是字典")
 	}
-	tensors := map[string]*Tensor{}
-	cfg := map[string]interface{}{}
+	tensors = map[string]*Tensor{}
+	cfg = map[string]interface{}{}
 	for k, val := range root {
 		switch x := val.(type) {
 		case *Tensor:
@@ -1003,14 +1025,20 @@ func (p *pickler) storage(ref storageRef) ([]float32, error) {
 	if file == nil {
 		return nil, fmt.Errorf("权重文件缺少 storage %s", ref.Key)
 	}
+	if file.UncompressedSize64 > 1<<30 {
+		return nil, fmt.Errorf("权重存储 %s 体积超过上限", ref.Key)
+	}
 	rc, err := file.Open()
 	if err != nil {
 		return nil, err
 	}
-	buf, err := io.ReadAll(rc)
+	buf, err := io.ReadAll(io.LimitReader(rc, (1<<30)+1))
 	rc.Close()
 	if err != nil {
 		return nil, err
+	}
+	if len(buf) > 1<<30 {
+		return nil, fmt.Errorf("权重存储 %s 体积超过上限", ref.Key)
 	}
 	var vals []float32
 	switch ref.Class {

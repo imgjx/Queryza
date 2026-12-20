@@ -44,6 +44,9 @@ type Server struct {
 	crawlMu     sync.Mutex
 	crawlCancel context.CancelFunc
 	crawlCtx    context.Context
+
+	loginMu    sync.Mutex
+	loginFails map[string]*loginFailEntry
 }
 
 func NewServer(cfg *config.Config, db *store.DB, cache store.Cache, cw *crawler.Crawler,
@@ -188,6 +191,7 @@ func clientIP(r *http.Request) string {
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	var req cluster.RegisterReq
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 200, cluster.EnrollResp{OK: false, Err: "请求格式错误"})
 		return
@@ -237,8 +241,9 @@ func (s *Server) handleInternalOwned(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if q := r.URL.Query().Get("node_id"); q != "" {
-		nodeID = q
+	if q := strings.TrimSpace(r.URL.Query().Get("node_id")); q != "" && q != nodeID {
+		writeErr(w, http.StatusForbidden, "节点标识与签名不一致")
+		return
 	}
 	routes, shards := s.master.OwnedRoutes(nodeID)
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "routes": routes, "shards": shards})
@@ -328,10 +333,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad request")
 		return
 	}
-	id := req.NodeID
-	if id == "" {
-		id = nodeID
+	if req.NodeID != "" && req.NodeID != nodeID {
+		writeErr(w, http.StatusForbidden, "节点标识与签名不一致")
+		return
 	}
+	id := nodeID
 	if err := s.master.Heartbeat(id, req.DocCount, req.Config, req.Version, clientIP(r)); err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
@@ -394,12 +400,23 @@ func (s *Server) ownedDomains() map[string]bool {
 }
 
 func (s *Server) handleAssign(w http.ResponseWriter, r *http.Request) {
-	domain := r.URL.Query().Get("domain")
+	// 会新建域名归属并写库，属于内部状态变更，必须走节点签名校验
+	if _, _, ok := s.requireInternal(w, r); !ok {
+		return
+	}
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	if domain == "" {
+		writeErr(w, 400, "缺少 domain 参数")
+		return
+	}
 	node := s.master.AssignDomain(domain)
 	writeJSON(w, 200, map[string]interface{}{"domain": domain, "node_id": node})
 }
 
 // ---------- API 路由 ----------
+
+// maxQueryBytes 单次查询/前缀补全的最大长度，避免超长输入拖垮分词、缓存与数据库。
+const maxQueryBytes = 2048
 
 func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimSuffix(r.URL.Path, "/")
@@ -423,20 +440,100 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// loginFailEntry 记录某个来源 IP 的连续登录失败。
+type loginFailEntry struct {
+	fails int
+	until time.Time
+	last  time.Time
+}
+
+const (
+	loginMaxFails   = 8
+	loginLockout    = 10 * time.Minute
+	loginMaxEntries = 4096
+)
+
+// loginKey 取直连来源地址（不信任客户端可伪造的 X-Forwarded-For）。
+func loginKey(r *http.Request) string {
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return h
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) loginLocked(key string, now time.Time) bool {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	e := s.loginFails[key]
+	return e != nil && now.Before(e.until)
+}
+
+func (s *Server) loginFail(key string, now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = map[string]*loginFailEntry{}
+	}
+	// 控制表大小：清理 30 分钟前的陈旧记录；仍然满载时淘汰任意一条，防止伪造来源堆积内存
+	if len(s.loginFails) > 1024 {
+		for k, v := range s.loginFails {
+			if now.Sub(v.last) > 30*time.Minute {
+				delete(s.loginFails, k)
+			}
+		}
+	}
+	e := s.loginFails[key]
+	if e == nil {
+		if len(s.loginFails) >= loginMaxEntries {
+			for k := range s.loginFails {
+				delete(s.loginFails, k)
+				break
+			}
+		}
+		e = &loginFailEntry{}
+		s.loginFails[key] = e
+	}
+	e.fails++
+	e.last = now
+	if e.fails >= loginMaxFails {
+		e.until = now.Add(loginLockout)
+		e.fails = 0
+	}
+}
+
+func (s *Server) loginOK(key string) {
+	s.loginMu.Lock()
+	delete(s.loginFails, key)
+	s.loginMu.Unlock()
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "只支持 POST")
+		return
+	}
+	key := loginKey(r)
+	now := time.Now()
+	if s.loginLocked(key, now) {
+		writeErr(w, 429, "登录失败次数过多，请稍后再试")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
 	tok, ok := s.admin.Login(req.Username, req.Password)
 	if !ok {
+		s.loginFail(key, now)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	s.loginOK(key)
 	writeJSON(w, 200, map[string]interface{}{"token": tok, "expires_in": 86400})
 }
 
@@ -477,6 +574,7 @@ func (s *Server) handlePublicSearch(w http.ResponseWriter, r *http.Request) {
 	req.Offset = atoiDefault(r.URL.Query().Get("offset"), -1)
 
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
 			if req.Query != "" {
 				q = req.Query
@@ -485,9 +583,17 @@ func (s *Server) handlePublicSearch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if len(q) > maxQueryBytes {
+		writeErr(w, 400, "查询语句过长")
+		return
+	}
 	key, err := s.keys.Verify(r.Context(), s.extractAPIKey(r))
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if !auth.HasScope(key, "search") {
+		writeErr(w, http.StatusForbidden, auth.ErrForbidden.Error())
 		return
 	}
 
@@ -525,8 +631,13 @@ func (s *Server) handlePublicSearch(w http.ResponseWriter, r *http.Request) {
 
 // handleSuggest 前缀补全，供搜索框联想；与检索共用 API 密钥。
 func (s *Server) handleSuggest(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.keys.Verify(r.Context(), s.extractAPIKey(r)); err != nil {
+	key, err := s.keys.Verify(r.Context(), s.extractAPIKey(r))
+	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if !auth.HasScope(key, "search") {
+		writeErr(w, http.StatusForbidden, auth.ErrForbidden.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{
@@ -535,18 +646,24 @@ func (s *Server) handleSuggest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// escapeLike 把 LIKE 前缀里的通配符转义成字面量，避免用户输入 % 或 _ 扫全表。
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 // suggest 联想词：优先历史真实查询（完整短语），再用词项前缀兜底。
 // bigram 索引里没有完整中文词，只靠 terms 前缀补全效果很差。
 func (s *Server) suggest(ctx context.Context, prefix string) []string {
 	prefix = strings.TrimSpace(prefix)
 	items := []string{}
-	if prefix == "" {
+	if prefix == "" || len(prefix) > 200 {
 		return items
 	}
+	like := escapeLike(prefix) + "%"
 	seen := map[string]bool{}
 	rows, err := s.db.QueryContext(ctx, `SELECT query FROM query_logs
 		WHERE query LIKE ? AND CHAR_LENGTH(query) <= 40
-		GROUP BY query ORDER BY COUNT(*) DESC LIMIT 10`, prefix+"%")
+		GROUP BY query ORDER BY COUNT(*) DESC LIMIT 10`, like)
 	if err == nil {
 		for rows.Next() {
 			var t string
@@ -559,7 +676,7 @@ func (s *Server) suggest(ctx context.Context, prefix string) []string {
 	}
 	if len(items) < 8 {
 		rows, err := s.db.QueryContext(ctx, `SELECT term FROM terms
-			WHERE term LIKE ? ORDER BY df DESC LIMIT 10`, prefix+"%")
+			WHERE term LIKE ? ORDER BY df DESC LIMIT 10`, like)
 		if err == nil {
 			for rows.Next() {
 				var t string

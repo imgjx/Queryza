@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -178,7 +181,13 @@ func main() {
 	}()
 
 	adminUser := envOr("QZ_ADMIN_USER", "admin")
-	adminPass := envOr("QZ_ADMIN_PASS", "admin123")
+	adminPass := envOr("QZ_ADMIN_PASS", "")
+	if adminPass == "" {
+		adminPass = envOr("QZ_ADMIN_PASSWORD", "") // 兼容打包脚本里的旧变量名
+	}
+	if adminPass == "" {
+		adminPass = "admin123"
+	}
 	keys := auth.NewManager(db, cache)
 	adminAuth := auth.NewAdminAuth(adminUser, adminPass, 24)
 
@@ -293,7 +302,10 @@ func main() {
 		log.Printf(" Queryza v%s 已启动  角色=%s 节点=%s", version, cfg.Cluster.Role, cfg.Cluster.NodeID)
 		log.Printf(" 服务端口: %s", cfg.Server.Addr)
 		log.Printf(" 管理后台: %s", cfg.Server.AdminPath)
-		log.Printf(" 登录账号: %s / %s", adminUser, adminPass)
+		log.Printf(" 登录账号: %s", adminUser)
+		if adminPass == "admin123" {
+			log.Printf(" 警告: 正在使用默认管理员密码，公网部署请设置 QZ_ADMIN_PASS 环境变量")
+		}
 		log.Printf("========================================")
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP 服务: %v", err)
@@ -609,11 +621,9 @@ func splitList(s string) []string {
 }
 
 func randSuffix() string {
-	const a = "abcdefghijklmnopqrstuvwxyz0123456789"
 	b := make([]byte, 6)
-	now := time.Now().UnixNano()
-	for i := range b {
-		b[i] = a[int(now>>uint(i*5))%len(a)]
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
-	return string(b)
+	return hex.EncodeToString(b)
 }

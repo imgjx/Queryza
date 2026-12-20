@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,9 @@ import (
 //
 //	X-QZ-Node: 节点 ID
 //	X-QZ-Ts:   Unix 秒
-//	X-QZ-Sign: HMAC(secret, nodeID\nts\nMETHOD\npath\nbody)
+//	X-QZ-Sign: HMAC(secret, nodeID\nts\nMETHOD\ntarget\nbody)
+//
+// target 为 path，带查询串时含 "?rawquery"（防止中间人篡改参数）。
 //
 // 每个节点一把独立密钥，主节点在管理后台创建节点时生成，节点首次 enroll 时领取。
 const (
@@ -52,6 +55,17 @@ func signPayload(secret, nodeID, ts, method, path string, body []byte) string {
 }
 
 // SignRequest 给请求写入鉴权头。
+// signTarget 返回参与签名的请求目标：path，带查询串时含 "?rawquery"。
+func signTarget(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery == "" {
+		return u.Path
+	}
+	return u.Path + "?" + u.RawQuery
+}
+
 func SignRequest(req *http.Request, secret, nodeID string, body []byte) {
 	if secret == "" {
 		return
@@ -59,7 +73,7 @@ func SignRequest(req *http.Request, secret, nodeID string, body []byte) {
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set(HdrNode, nodeID)
 	req.Header.Set(HdrTs, ts)
-	req.Header.Set(HdrSign, signPayload(secret, nodeID, ts, req.Method, req.URL.Path, body))
+	req.Header.Set(HdrSign, signPayload(secret, nodeID, ts, req.Method, signTarget(req.URL), body))
 }
 
 // VerifyRequest 校验请求签名，返回节点 ID。
@@ -85,7 +99,7 @@ func VerifyRequest(r *http.Request, body []byte, secretFor func(nodeID string) (
 	if secret == "" {
 		return "", ErrBadAuth
 	}
-	want := signPayload(secret, nodeID, tsStr, r.Method, r.URL.Path, body)
+	want := signPayload(secret, nodeID, tsStr, r.Method, signTarget(r.URL), body)
 	if !hmac.Equal([]byte(want), []byte(sign)) {
 		return "", ErrBadAuth
 	}

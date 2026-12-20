@@ -58,6 +58,9 @@ func (a *AdminAuth) Verify(token string) bool {
 	if len(parts) != 2 {
 		return false
 	}
+	if parts[0] != a.user {
+		return false
+	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
 		return false

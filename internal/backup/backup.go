@@ -9,6 +9,8 @@
 package backup
 
 import (
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -18,6 +20,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -227,9 +230,9 @@ func (r *Runner) RunDomain(ctx context.Context, domain, dstNode, dstAddr, trigge
 		pw.CloseWithError(err)
 	}()
 
-	url := strings.TrimRight(dstAddr, "/") + "/internal/backup/import?domain=" + urlQueryEscape(domain)
+	target := strings.TrimRight(dstAddr, "/") + "/internal/backup/import?domain=" + url.QueryEscape(domain)
 	cr := &countReader{r: pr}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, cr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, cr)
 	if err != nil {
 		pr.CloseWithError(err)
 		return r.fail(job, err)
@@ -280,13 +283,20 @@ func (r *Runner) record(j Job) {
 // Import 接收对端推来的数据，写入本地库。返回文档数与倒排条数。
 //
 // 幂等：同一文档重复推会先回退旧倒排的 df 再写入，df 不会越推越大。
-func (r *Runner) Import(ctx context.Context, rd io.Reader) (int64, int64, error) {
-	gz, err := gzip.NewReader(rd)
+// 同时限制解压后总字节数、单条记录大小、文档数与倒排数，防止压缩炸弹/超大 JSON
+// 把接收节点内存或数据库拖垮；doc.domain 必须与 URL 里的目标 domain 一致。
+func (r *Runner) Import(ctx context.Context, domain string, rd io.Reader) (int64, int64, error) {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return 0, 0, errors.New("缺少 domain")
+	}
+	lr := &importLimitReader{r: rd, n: maxImportBytes + 1}
+	gz, err := gzip.NewReader(lr)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer gz.Close()
-	dec := json.NewDecoder(gz)
+	br := bufio.NewReaderSize(gz, 64*1024)
 
 	var curDoc int64
 	var totalDocs, totalPosts int64
@@ -305,17 +315,34 @@ func (r *Runner) Import(ctx context.Context, rd io.Reader) (int64, int64, error)
 	}
 
 	for {
-		var rc rec
-		if err := dec.Decode(&rc); err != nil {
-			if err == io.EOF {
+		line, lerr := readImportLine(br, maxImportLine)
+		if lerr != nil {
+			if lerr == io.EOF && len(bytes.TrimSpace(line)) == 0 {
 				break
 			}
+			return totalDocs, totalPosts, lerr
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var rc rec
+		if err := json.Unmarshal(line, &rc); err != nil {
 			return totalDocs, totalPosts, err
 		}
 		switch rc.T {
 		case "doc":
 			if err := flush(); err != nil {
 				return totalDocs, totalPosts, err
+			}
+			if rc.Doc == nil || rc.Doc.URL == "" || rc.Doc.URLHash == "" {
+				return totalDocs, totalPosts, errors.New("文档记录缺少 url/url_hash")
+			}
+			if strings.TrimSpace(rc.Doc.Domain) != domain {
+				return totalDocs, totalPosts, fmt.Errorf("备份文档域名不匹配: %q", rc.Doc.Domain)
+			}
+			if totalDocs >= maxImportDocs {
+				return totalDocs, totalPosts, errors.New("备份文档数量超过上限")
 			}
 			id, err := r.upsertDoc(ctx, rc.Doc)
 			if err != nil {
@@ -329,6 +356,12 @@ func (r *Runner) Import(ctx context.Context, rd io.Reader) (int64, int64, error)
 			if curDoc == 0 {
 				return totalDocs, totalPosts, errors.New("倒排记录出现在文档之前")
 			}
+			if strings.TrimSpace(rc.Term) == "" || rc.TF <= 0 {
+				return totalDocs, totalPosts, errors.New("倒排记录非法")
+			}
+			if totalPosts+int64(len(pend)) >= maxImportPostings {
+				return totalDocs, totalPosts, errors.New("备份倒排数量超过上限")
+			}
 			pend = append(pend, Posting{Term: rc.Term, TF: rc.TF})
 			if len(pend) >= 2000 {
 				if err := flush(); err != nil {
@@ -339,6 +372,10 @@ func (r *Runner) Import(ctx context.Context, rd io.Reader) (int64, int64, error)
 			if err := flush(); err != nil {
 				return totalDocs, totalPosts, err
 			}
+			// 读到流末尾以校验 gzip CRC，同时拒绝 end 之后夹带的大量数据
+			if _, err := io.Copy(io.Discard, gz); err != nil {
+				return totalDocs, totalPosts, err
+			}
 			return totalDocs, totalPosts, nil
 		}
 	}
@@ -346,6 +383,58 @@ func (r *Runner) Import(ctx context.Context, rd io.Reader) (int64, int64, error)
 		return totalDocs, totalPosts, err
 	}
 	return totalDocs, totalPosts, nil
+}
+
+const (
+	maxImportBytes    = int64(1) << 30 // 解压后总上限 1 GiB
+	maxImportLine     = 64 << 20       // 单条 JSON 记录上限
+	maxImportDocs     = 1_000_000
+	maxImportPostings = 20_000_000
+)
+
+var (
+	errImportTooLarge = errors.New("备份数据超过大小上限")
+	errImportLineLong = errors.New("备份记录过大")
+)
+
+// importLimitReader 读到超过上限后返回错误而不是静默 EOF，保证解压炸弹会被判失败。
+type importLimitReader struct {
+	r io.Reader
+	n int64
+}
+
+func (l *importLimitReader) Read(p []byte) (int, error) {
+	if l.n <= 0 {
+		return 0, errImportTooLarge
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n -= int64(n)
+	return n, err
+}
+
+// readImportLine 按行读取并限制单行最大长度（备份流是 JSON Lines）。
+func readImportLine(br *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > max {
+			return nil, errImportLineLong
+		}
+		buf = append(buf, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			if err == io.EOF && len(bytes.TrimSpace(buf)) > 0 {
+				return buf, nil
+			}
+			return buf, err
+		}
+		return buf, nil
+	}
 }
 
 func (r *Runner) upsertDoc(ctx context.Context, d *Doc) (int64, error) {
@@ -634,12 +723,6 @@ func scanDocs(rows *sql.Rows) ([]Doc, error) {
 		out = append(out, d)
 	}
 	return out, rows.Err()
-}
-
-// urlQueryEscape 只转义域名里可能出现的少量字符，避免引入额外依赖。
-func urlQueryEscape(s string) string {
-	r := strings.NewReplacer("+", "%2B", "&", "%26", "#", "%23", " ", "%20", "?", "%3F")
-	return r.Replace(s)
 }
 
 // countReader 统计实际发出的字节数（gzip 后），用于任务记录。

@@ -84,7 +84,7 @@ type Crawler struct {
 	// 瞬时并发上限：同一时刻真正在途的请求数天花板，与 concLimit 取小
 	inflightCap atomic.Int64
 	inflight    atomic.Int64
-	maxPages  atomic.Int64
+	maxPages    atomic.Int64
 
 	// 动态 worker 池：Run 期间保存通道与 WaitGroup，SetConcurrency 调大时可即时扩容。
 	work      chan Task
@@ -112,6 +112,7 @@ func New(cfg *config.Config, db *store.DB, cache store.Cache, nodeID string, pro
 		knownDomains:    map[string]struct{}{},
 		discoveredPages: map[string]int{},
 	}
+	c.fetcher.SetHostPolicy(c.domainAllowed)
 	c.frontier.setSink(c.writer)
 	// 瞬时待抓上限：与「表总行数上限」两道闸门，前者防积压冲爆，后者防历史行无限涨
 	c.frontier.SetMaxPending(cfg.Crawler.QueueCap())

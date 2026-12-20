@@ -58,7 +58,7 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	docs, posts, err := s.backup.Import(r.Context(), r.Body)
+	docs, posts, err := s.backup.Import(r.Context(), domain, r.Body)
 	if err != nil {
 		writeErr(w, 500, "接收失败: "+err.Error())
 		return

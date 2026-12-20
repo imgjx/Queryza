@@ -97,12 +97,14 @@ func URLHash(u string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// hostOf 只取规范化主机名（小写、不含端口），避免 example.com:8080 这类写法
+// 绕过 allow_domains / block_domains 的域名匹配。
 func hostOf(u string) string {
 	pu, err := url.Parse(u)
 	if err != nil {
 		return ""
 	}
-	return pu.Host
+	return strings.ToLower(pu.Hostname())
 }
 
 // Enqueue 批量入队，已存在则忽略。返回新增数量。

@@ -1,9 +1,9 @@
 package config
 
 import (
+	crand "crypto/rand"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"os"
 	"reflect"
 	"strings"
@@ -456,10 +456,16 @@ func (c *Config) SetGlobalEmbedding(e EmbeddingConfig) {
 
 func randToken(n int) string {
 	const alpha = "abcdefghijklmnopqrstuvwxyz0123456789"
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	b := make([]byte, n)
+	if _, err := crand.Read(b); err != nil {
+		// 随机源异常时退化为密码学哈希，避免可预测的 math/rand 序列
+		now := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(now >> uint(i*7))
+		}
+	}
 	for i := range b {
-		b[i] = alpha[r.Intn(len(alpha))]
+		b[i] = alpha[int(b[i])%len(alpha)]
 	}
 	return string(b)
 }

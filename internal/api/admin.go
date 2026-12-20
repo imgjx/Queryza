@@ -1041,7 +1041,7 @@ func hostOfURL(u string) string {
 	if err != nil {
 		return ""
 	}
-	return pu.Host
+	return strings.ToLower(pu.Hostname())
 }
 
 func hashOf(u string) string { return crawler.URLHash(u) }
