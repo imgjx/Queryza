@@ -3,6 +3,8 @@ package qzcache
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -243,5 +245,129 @@ func TestConcurrentAndClosed(t *testing.T) {
 	}
 	if _, ok, err := nilc.Get([]byte("a")); ok || err == nil {
 		t.Fatal("nil cache Get 应报错")
+	}
+}
+
+// Close 与并发读写同时发生时不能有数据竞争或释放后使用。
+func TestConcurrentClose(t *testing.T) {
+	for round := 0; round < 10; round++ {
+		c := New(8, 64)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 200; i++ {
+					k := []byte(fmt.Sprintf("k%d-%d", id, i%23))
+					_ = c.Set(k, []byte("v"), time.Minute)
+					_, _, _ = c.Get(k)
+					c.Incr([]byte("cnt"), 0)
+					c.ZIncr([]byte("z"), []byte("m"), 1)
+					_, _ = c.ZRevAll([]byte("z"), 5)
+					_ = c.Entries()
+					_, _ = c.Stats()
+					_ = c.CountPrefix([]byte("k"))
+					_ = c.String()
+				}
+			}(g)
+		}
+		close(start)
+		c.Close()
+		wg.Wait()
+	}
+}
+
+// 超大的 n 不能被 C.int 截断成小数（例如 2^32+1 截断成 1 只返回 1 条）。
+func TestZRevAllHugeNClamped(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("仅在 64 位 int 下可构造超过 int32 的 n")
+	}
+	c := New(0, 0)
+	defer c.Close()
+	for _, m := range []string{"a", "b", "c"} {
+		_ = c.ZAdd([]byte("z"), []byte(m), 1)
+	}
+	items, err := c.ZRevAll([]byte("z"), int(1<<32)+1)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("超大 n 应等价于全部返回: len=%d err=%v", len(items), err)
+	}
+}
+
+func TestZSetRejectsNonFiniteScores(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	nan := math.NaN()
+	inf := math.Inf(1)
+	if err := c.ZAdd([]byte("z"), []byte("a"), nan); err == nil {
+		t.Fatal("NaN 分数应被拒绝")
+	}
+	if err := c.ZAdd([]byte("z"), []byte("a"), inf); err == nil {
+		t.Fatal("Inf 分数应被拒绝")
+	}
+	if items, err := c.ZRevAll([]byte("z"), 0); err != nil || len(items) != 0 {
+		t.Fatalf("拒绝后不应写入成员: %+v %v", items, err)
+	}
+	if err := c.ZAdd([]byte("z"), []byte("a"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if s := c.ZIncr([]byte("z"), []byte("a"), nan); s != 0 {
+		t.Fatalf("NaN delta 应失败: %v", s)
+	}
+	if s := c.ZIncr([]byte("z"), []byte("a"), inf); s != 0 {
+		t.Fatalf("Inf delta 应失败: %v", s)
+	}
+	// 溢出到 Inf 后应保持原分数
+	if err := c.ZAdd([]byte("z"), []byte("b"), math.MaxFloat64); err != nil {
+		t.Fatal(err)
+	}
+	if s := c.ZIncr([]byte("z"), []byte("b"), math.MaxFloat64); s != 0 {
+		t.Fatalf("溢出应被拒绝: %v", s)
+	}
+	items, err := c.ZRevAll([]byte("z"), 0)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
+	for _, it := range items {
+		if math.IsNaN(it.Score) || math.IsInf(it.Score, 0) {
+			t.Fatalf("集合中出现非有限分数: %+v", it)
+		}
+		if it.Member == "b" && it.Score != math.MaxFloat64 {
+			t.Fatalf("溢出后原分数应保持不变: %+v", it)
+		}
+	}
+}
+
+// 计数高位为 1（负数位模式）时解码不能触发有符号移位 UB，应正常 +1。
+func TestIncrNegativeBitPatternSafe(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	buf := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	if err := c.Set([]byte("neg"), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.Incr([]byte("neg"), 0); n != 0 {
+		t.Fatalf("-1 自增后应为 0，实际 %d", n)
+	}
+	v, ok, err := c.Get([]byte("neg"))
+	if err != nil || !ok || len(v) != 8 || binary.LittleEndian.Uint64(v) != 0 {
+		t.Fatalf("存储结果异常: %v %v %v", v, ok, err)
+	}
+}
+
+// 计数达到 LLONG_MAX 后应饱和，不能触发有符号溢出 UB 或回绕成负数。
+func TestIncrSaturatesAtMaxInt64(t *testing.T) {
+	c := New(0, 0)
+	defer c.Close()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(math.MaxInt64))
+	if err := c.Set([]byte("cnt"), buf[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if n := c.Incr([]byte("cnt"), 0); n != math.MaxInt64 {
+			t.Fatalf("应在 MaxInt64 饱和，实际 %d", n)
+		}
 	}
 }

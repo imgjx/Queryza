@@ -298,7 +298,9 @@ qzpack_writer* qzpack_writer_open(const char* path, int block_target) {
     }
     w->fp = fdopen(fd, "wb");
     if (!w->fp) {
+      // fdopen 失败时 fd 已关闭，但刚创建的空临时文件仍在，必须删掉避免残留
       ::close(fd);
+      ::unlink(path);
       delete w;
       return nullptr;
     }

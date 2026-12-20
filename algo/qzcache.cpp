@@ -3,10 +3,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -85,8 +89,8 @@ void removeKey(Shard& s, const std::string& k) {
   }
 }
 
-void evictOverflow(Shard& s, int cap, long long now) {
-  // 先清尾部过期项，再按 LRU 淘汰
+void evictOverflow(Shard& s, int cap) {
+  // 按 LRU 从尾部淘汰直到不超过分片容量
   while (!s.lru.empty()) {
     bool over = cap > 0 && (int)s.kv.size() > cap;
     if (!over) break;
@@ -104,7 +108,8 @@ inline void putF64(std::string& b, double d) {
   for (int i = 0; i < 8; i++) b.push_back((char)((v >> (8 * i)) & 0xFF));
 }
 inline void putI64(std::string& b, long long v) {
-  for (int i = 0; i < 8; i++) b.push_back((char)((v >> (8 * i)) & 0xFF));
+  uint64_t u = (uint64_t)v; // 固定按二补码小端输出，避免负数右移的实现定义行为
+  for (size_t i = 0; i < 8; i++) b.push_back((char)((u >> (8 * i)) & 0xFF));
 }
 
 } // namespace
@@ -129,11 +134,12 @@ qzcache* qzcache_new(int shards, int capacity_per_shard) {
   if (shards <= 0) shards = 64;
   if (shards > 1024) shards = 1024;
   try {
-    qzcache* c = new qzcache();
+    // 用 unique_ptr 接管：分片数组分配失败时不会泄漏 qzcache 对象本身
+    std::unique_ptr<qzcache> c(new qzcache());
     c->shards = shards;
     c->capPerShard = capacity_per_shard > 0 ? capacity_per_shard : 0;
     c->sh = new Shard[(size_t)shards];
-    return c;
+    return c.release();
   } catch (...) {
     return nullptr;
   }
@@ -159,7 +165,7 @@ int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen
     e.lastUse = now;
     s.kv[k] = std::move(e);
     touch(s, k, s.kv[k]);
-    evictOverflow(s, c->capPerShard, now);
+    evictOverflow(s, c->capPerShard);
     return 0;
   } catch (...) {
     return -1;
@@ -167,9 +173,10 @@ int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen
 }
 
 int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen) {
+  // 先清零有效输出指针：参数错误等任何失败路径，调用方都能安全 free(NULL)
+  if (out) *out = nullptr;
+  if (outlen) *outlen = 0;
   if (!c || !key || klen <= 0 || !out || !outlen) return -1;
-  *out = nullptr;
-  *outlen = 0;
   try {
     Shard& s = c->shardFor(key, klen);
     long long now = nowMs();
@@ -220,7 +227,7 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) 
     long long now = nowMs();
     std::string k((const char*)key, (size_t)klen);
     std::lock_guard<std::mutex> lk(s.mu);
-    long long n = 0;
+    uint64_t u = 0;
     auto it = s.kv.find(k);
     bool fresh = (it == s.kv.end() || expired(it->second, now));
     long long keepExp = 0;
@@ -228,19 +235,23 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) 
       keepExp = it->second.expireAt;
       if (it->second.val.size() >= 8) {
         const uint8_t* p = (const uint8_t*)it->second.val.data();
-        for (int i = 0; i < 8; i++) n |= (long long)p[i] << (8 * i);
+        for (size_t i = 0; i < 8; i++) u |= (uint64_t)p[i] << (8 * i);
       }
     }
-    n++;
+    long long n = 0;
+    memcpy(&n, &u, sizeof(n)); // 按位还原有符号计数，避免移位/转换未定义行为
+    // 达到 LLONG_MAX 后饱和，避免有符号整数溢出（C++ 未定义行为）
+    if (n < std::numeric_limits<long long>::max()) n++;
+    uint64_t outU = (uint64_t)n; // 负数按二补码取模转换，位模式确定
     Entry e;
     e.val.resize(8);
-    for (int i = 0; i < 8; i++) e.val[i] = (char)((n >> (8 * i)) & 0xFF);
+    for (size_t i = 0; i < 8; i++) e.val[i] = (char)((outU >> (8 * i)) & 0xFF);
     long long ttl = clampTTL(ttl_ms);
     e.expireAt = fresh ? (ttl > 0 ? now + ttl : 0) : keepExp;
     e.lastUse = now;
     s.kv[k] = std::move(e);
     touch(s, k, s.kv[k]);
-    evictOverflow(s, c->capPerShard, now);
+    evictOverflow(s, c->capPerShard);
     return n;
   } catch (...) {
     return 0;
@@ -249,6 +260,8 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) 
 
 int qzcache_zadd(qzcache* c, const void* zkey, int zklen, const void* member, int mlen, double score) {
   if (!c || !zkey || zklen <= 0 || !member || mlen <= 0) return -1;
+  // NaN / Inf 会破坏排序比较器的严格弱序，必须拒绝
+  if (!std::isfinite(score)) return -1;
   try {
     Shard& s = c->shardFor(zkey, zklen);
     std::string zk((const char*)zkey, (size_t)zklen);
@@ -265,13 +278,21 @@ int qzcache_zadd(qzcache* c, const void* zkey, int zklen, const void* member, in
 
 double qzcache_zincr(qzcache* c, const void* zkey, int zklen, const void* member, int mlen, double delta) {
   if (!c || !zkey || zklen <= 0 || !member || mlen <= 0) return 0;
+  if (!std::isfinite(delta)) return 0;
   try {
     Shard& s = c->shardFor(zkey, zklen);
     std::string zk((const char*)zkey, (size_t)zklen);
     std::string m((const char*)member, (size_t)mlen);
     std::lock_guard<std::mutex> lk(s.mu);
+    double cur = 0;
+    auto it = s.zsets.find(zk);
+    if (it != s.zsets.end()) {
+      auto mi = it->second.find(m);
+      if (mi != it->second.end()) cur = mi->second;
+    }
+    double v = cur + delta;
+    if (!std::isfinite(v)) return 0;
     auto& z = s.zsets[zk];
-    double v = z[m] + delta;
     z[m] = v;
     pruneZSet(z);
     return v;
@@ -300,9 +321,9 @@ int qzcache_ztrim(qzcache* c, const void* zkey, int zklen, long long max) {
 }
 
 int qzcache_zrevall(qzcache* c, const void* zkey, int zklen, int n, void** out, int* outlen) {
+  if (out) *out = nullptr;
+  if (outlen) *outlen = 0;
   if (!c || !zkey || zklen <= 0 || !out || !outlen) return -1;
-  *out = nullptr;
-  *outlen = 0;
   try {
     Shard& s = c->shardFor(zkey, zklen);
     std::string zk((const char*)zkey, (size_t)zklen);
@@ -399,7 +420,7 @@ long long qzcache_evict_prefix(qzcache* c, const void* prefix, int plen, long lo
   if ((long long)cands.size() <= max) return (long long)cands.size();
   std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.lastUse < b.lastUse; });
   long long over = (long long)cands.size() - max;
-  for (long long i = 0; i < over; i++) {
+  for (size_t i = 0; i < (size_t)over; i++) {
     Shard& s = c->sh[cands[i].shard];
     std::lock_guard<std::mutex> lk(s.mu);
     removeKey(s, cands[i].k);
@@ -430,6 +451,8 @@ long long qzcache_count_prefix(qzcache* c, const void* prefix, int plen) {
 }
 
 void qzcache_stats(qzcache* c, long long* hits, long long* misses) {
+  if (hits) *hits = 0;
+  if (misses) *misses = 0;
   if (!c) return;
   c->statMu.lock();
   if (hits) *hits = c->hits;

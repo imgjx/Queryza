@@ -21,7 +21,8 @@ void qzcache_free(qzcache* c);
 
 /* 写入/覆盖键值；ttl_ms<=0 表示不过期。成功 0，失败 -1。 */
 int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen, long long ttl_ms);
-/* 读取：命中返回 1（*out 为 malloc 拷贝，调用方 qzcache_freebuf），未命中 0，错误 -1。 */
+/* 读取：命中返回 1（*out 为 malloc 拷贝，调用方 qzcache_freebuf），未命中 0，错误 -1。
+ * 任何失败路径都会把有效的 *out 与 *outlen 清零，调用方可安全 qzcache_freebuf(*out)。 */
 int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen);
 int qzcache_del(qzcache* c, const void* key, int klen);
 
@@ -40,6 +41,7 @@ int qzcache_ztrim(qzcache* c, const void* zkey, int zklen, long long max);
  * 按分数降序返回前 n 个成员（n<=0 全部）。打包格式：
  * 连续 [double score(8 字节小端)][uint32 mlen][member]，按 score 降序。
  * 空集合返回 0 且不分配；命中条数返回 >=0，错误 -1。
+ * 失败路径同样会把有效的 *out 与 *outlen 清零。
  */
 int qzcache_zrevall(qzcache* c, const void* zkey, int zklen, int n, void** out, int* outlen);
 
@@ -56,7 +58,7 @@ long long qzcache_entries(qzcache* c);
 long long qzcache_evict_prefix(qzcache* c, const void* prefix, int plen, long long max);
 long long qzcache_count_prefix(qzcache* c, const void* prefix, int plen);
 
-/* 命中/未命中计数（查询缓存调优用）。 */
+/* 命中/未命中计数（查询缓存调优用）；c 为 NULL 时输出清零。 */
 void qzcache_stats(qzcache* c, long long* hits, long long* misses);
 
 void qzcache_freebuf(void* p);
