@@ -317,8 +317,10 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 				"mode":                   s.cfg.Crawler.Mode,
 				"proxy_group":            s.cfg.Crawler.ProxyGroup,
 				"shard_docs":             s.cfg.Cluster.ShardDocsPerNode,
+				"allow_http":             s.cfg.GlobalAllowHTTP(),
+				"allow_expired_cert":     s.cfg.GlobalAllowExpiredCert(),
 			},
-			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "max_hot_cache", "max_docs_per_node", "embedding"},
+			"hot_fields":         []string{"concurrency", "per_domain_interval_ms", "max_pages_per_run", "weight", "max_hot_cache", "max_docs_per_node", "embedding", "allow_http", "allow_expired_cert"},
 			"self_id":            s.cfg.Cluster.NodeID,
 			"models":             s.embeddingModels(),
 			"quant_modes":        embedding.QuantModes,
@@ -353,7 +355,7 @@ func (s *Server) aNodeConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "applied_now": applied,
-		"note": "并发、同域间隔、单次上限、权重立即生效；模式/代理组/请求头在节点下一轮轮询后生效",
+		"note": "并发、同域间隔、单次上限、权重、HTTP/证书抓取开关立即生效；模式/代理组/请求头在节点下一轮轮询后生效",
 	})
 }
 
@@ -366,6 +368,18 @@ func (s *Server) applyHotConfig(o config.NodeOverride) {
 	}
 	if o.MaxPagesPerRun != nil {
 		s.crawler.SetMaxPages(*o.MaxPagesPerRun)
+	}
+	if s.crawler != nil {
+		allowHTTP := s.cfg.GlobalAllowHTTP()
+		if o.AllowHTTP != nil {
+			allowHTTP = *o.AllowHTTP
+		}
+		allowExpired := s.cfg.GlobalAllowExpiredCert()
+		if o.AllowExpiredCert != nil {
+			allowExpired = *o.AllowExpiredCert
+		}
+		s.crawler.SetAllowHTTP(allowHTTP)
+		s.crawler.SetAllowExpiredCert(allowExpired)
 	}
 	if o.Weight != nil && *o.Weight > 0 {
 		s.master.SetNodeWeight(s.cfg.Cluster.NodeID, *o.Weight)
@@ -782,6 +796,19 @@ func (s *Server) aConfig(w http.ResponseWriter, r *http.Request) {
 		s.crawler.SetProxies(s.effectiveProxies())
 		s.crawler.SetUA(s.cfg.Crawler.UAOverride, clientUAPool(s.cfg))
 		s.crawler.SetQueueCap(s.cfg.Crawler.QueueCap())
+		// 本节点若设置了独立覆盖，全局开关改动不应越权覆盖它
+		allowHTTP := s.cfg.GlobalAllowHTTP()
+		allowExpired := s.cfg.GlobalAllowExpiredCert()
+		if o, ok := s.nodeOverrides()[s.cfg.Cluster.NodeID]; ok {
+			if o.AllowHTTP != nil {
+				allowHTTP = *o.AllowHTTP
+			}
+			if o.AllowExpiredCert != nil {
+				allowExpired = *o.AllowExpiredCert
+			}
+		}
+		s.crawler.SetAllowHTTP(allowHTTP)
+		s.crawler.SetAllowExpiredCert(allowExpired)
 	}
 	// 搜索权重同样热生效：检索器改持配置指针 + 版本化缓存键，
 	// 权重一改旧缓存立即失效，不用等重启或缓存过期。
@@ -870,7 +897,9 @@ func (s *Server) configSnapshot() map[string]interface{} {
 			"max_inflight": s.cfg.Crawler.MaxInflightResolved(), "inflight_now": s.inflightNow(),
 			"max_pages_per_run": s.cfg.Crawler.MaxPagesPerRun,
 			"allow_domains":     s.cfg.Crawler.AllowDomains, "block_domains": s.cfg.Crawler.BlockDomains,
-			"sitemap": s.cfg.Crawler.Sitemap,
+			"sitemap":            s.cfg.Crawler.Sitemap,
+			"allow_http":         s.cfg.GlobalAllowHTTP(),
+			"allow_expired_cert": s.cfg.GlobalAllowExpiredCert(),
 		},
 		"embedding": publicEmbedding(s.cfg.GlobalEmbedding()),
 		"cluster": map[string]interface{}{

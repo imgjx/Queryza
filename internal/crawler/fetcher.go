@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,19 @@ type Fetcher struct {
 	gateMu   sync.Mutex
 	gateNext map[string]time.Time
 	gateGapN atomic.Int64 // 同域最小间隔（纳秒），支持运行时热更
+
+	// allowHTTP 是否允许抓取纯 HTTP 内容（默认允许）；关闭后仅接受 HTTPS 或会跳转到 HTTPS 的地址。
+	allowHTTP atomic.Bool
+	// allowExpiredCert 是否允许抓取证书已过期站点（仅放宽过期，无效证书仍拒绝）。
+	allowExpiredCert atomic.Bool
+
+	// 证书过期容忍客户端：按「代理 + 主机名」缓存，仅在标准校验因过期失败后重试使用
+	expiredMu      sync.Mutex
+	expiredClients map[string]*http.Client
+
+	// rootsOnce/roots 系统根证书池缓存（测试可替换），用于过期场景下的重新链校验
+	rootsOnce sync.Once
+	roots     *x509.CertPool
 }
 
 type robotsEntry struct {
@@ -81,9 +95,22 @@ func NewFetcher(headers map[string]string, proxies []string, timeoutSec int, per
 		gateNext: map[string]time.Time{},
 	}
 	f.gateGapN.Store(int64(perDomainMS) * int64(time.Millisecond))
+	f.allowHTTP.Store(true) // 默认允许 HTTP；抓取前仍会先确认是否跳转到 HTTPS
 	f.noProxyClient = f.newClient("")
 	return f
 }
+
+// SetAllowHTTP 运行时切换「是否允许抓取纯 HTTP 站点」。
+func (f *Fetcher) SetAllowHTTP(v bool) { f.allowHTTP.Store(v) }
+
+// AllowHTTP 当前 HTTP 抓取开关。
+func (f *Fetcher) AllowHTTP() bool { return f.allowHTTP.Load() }
+
+// SetAllowExpiredCert 运行时切换「是否允许抓取证书过期站点」（仅过期，无效证书不放行）。
+func (f *Fetcher) SetAllowExpiredCert(v bool) { f.allowExpiredCert.Store(v) }
+
+// AllowExpiredCert 当前证书过期容忍开关。
+func (f *Fetcher) AllowExpiredCert() bool { return f.allowExpiredCert.Load() }
 
 func cleanList(in []string) []string {
 	out := make([]string, 0, len(in))
@@ -168,16 +195,18 @@ func (f *Fetcher) transport(proxy string) *http.Transport {
 
 func (f *Fetcher) newClient(proxy string) *http.Client {
 	return &http.Client{
-		Timeout:   f.timeout,
-		Transport: f.transport(proxy),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 8 {
-				return errors.New("重定向次数过多")
-			}
-			// 重定向目标同样过协议/域名策略/公网地址校验，防止借跳转进入内网
-			return f.validateURLResolved(req.Context(), req.URL)
-		},
+		Timeout:       f.timeout,
+		Transport:     f.transport(proxy),
+		CheckRedirect: f.checkRedirect,
 	}
+}
+
+func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 8 {
+		return errors.New("重定向次数过多")
+	}
+	// 重定向目标同样过协议/域名策略/公网地址校验，防止借跳转进入内网
+	return f.validateURLResolved(req.Context(), req.URL)
 }
 
 func (f *Fetcher) client(proxy string) *http.Client {
@@ -315,7 +344,7 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 	}
 	req.Header.Set("User-Agent", f.pickUA())
 
-	resp, err := f.client(proxy).Do(req)
+	resp, err := f.do(req, proxy)
 	if err != nil {
 		res.Err = err
 		res.DurationMS = int(time.Since(start).Milliseconds())
@@ -325,6 +354,13 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, throttle bool) *Fetc
 
 	res.Status = resp.StatusCode
 	res.FinalURL = resp.Request.URL.String()
+	// 未能停留在 HTTPS（纯 HTTP 且未跳转，或从 HTTPS 跳回 HTTP）时，关闭 HTTP 抓取则拒绝。
+	// 默认 HTTP 允许时也会自动跟随 301/302/307/308 到 HTTPS。
+	if resp.Request.URL.Scheme != "https" && !f.allowHTTP.Load() {
+		res.Err = errors.New("HTTP 抓取已关闭：目标未跳转到 HTTPS")
+		res.DurationMS = int(time.Since(start).Milliseconds())
+		return res
+	}
 	res.ContentType = resp.Header.Get("Content-Type")
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20)) // 单页上限 8MB
 	if err != nil {
@@ -387,7 +423,7 @@ func (f *Fetcher) loadRobots(ctx context.Context, scheme, host string) ([]robots
 	// robots.txt 也用当前生效的 UA：站点的规则是按「谁在抓」给的，
 	// 问规则的人和使用规则的人必须是同一个身份，否则点名段落会对不上。
 	req.Header.Set("User-Agent", f.pickUA())
-	resp, err := f.client("").Do(req)
+	resp, err := f.do(req, "")
 	if err != nil {
 		return nil, 0
 	}

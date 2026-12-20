@@ -629,6 +629,7 @@ tbody tr:last-child td{border-bottom:none}
                 <div><b>{{ n.weight }}</b> 权重</div>
                 <div><b>{{ nodeCfg(n).concurrency || '—' }}</b> 并发线程</div>
                 <div><b class="mono" style="font-size:12px">{{ nodeEmb(n).model || '—' }}</b> 向量</div>
+                <div><b style="font-size:12px">{{ nodePolicy(n) }}</b> 抓取策略</div>
                 <div><b class="mono" style="font-size:12px">{{ n.last_ip || '—' }}</b> 来源 IP</div>
               </div>
               <div class="row" style="margin-top:14px;gap:8px">
@@ -950,6 +951,8 @@ tbody tr:last-child td{border-bottom:none}
               </div>
               <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.respect_robots"> 遵循 robots.txt</label>
               <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.sitemap"> 自动扫描 sitemap（启动抓取时发现站点地图里的 URL）</label>
+              <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.allow_http"> 允许抓取 HTTP 站点（抓取前默认先检查是否 302 跳转到 HTTPS；关闭后只抓 HTTPS 以及会跳转到 HTTPS 的站点）</label>
+              <label class="row" style="font-size:13px"><input type="checkbox" v-model="config.crawler.allow_expired_cert"> 允许抓取 SSL 证书已过期的站点（仅过期可放行；证书无效、不受信任、域名不匹配一律拒绝）</label>
             </div></div>
 
             <div class="panel" style="grid-column:1/-1"><div class="panel-head"><h3>请求头</h3><span class="sub">全局默认，节点可覆盖</span></div>
@@ -1121,6 +1124,20 @@ tbody tr:last-child td{border-bottom:none}
           </select></div>
         <div class="field" style="flex:1"><label>代理 IP 组</label>
           <input class="input" v-model="nodeCfgForm.proxy_group" placeholder="留空继承全局"></div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1"><label>HTTP 站点抓取</label>
+          <select class="input" v-model="nodeCfgForm.allowHttp">
+            <option value="">继承全局（{{ nodeCfgDefaults.allow_http ? '允许' : '仅 HTTPS' }}）</option>
+            <option value="on">允许（先检查是否 302 到 HTTPS）</option>
+            <option value="off">关闭（仅 HTTPS / 跳转 HTTPS 的站点）</option>
+          </select></div>
+        <div class="field" style="flex:1"><label>SSL 过期证书站点</label>
+          <select class="input" v-model="nodeCfgForm.allowExpiredCert">
+            <option value="">继承全局（{{ nodeCfgDefaults.allow_expired_cert ? '允许' : '拒绝' }}）</option>
+            <option value="on">允许（仅证书过期，无效证书仍拒绝）</option>
+            <option value="off">拒绝</option>
+          </select></div>
       </div>
       <div class="field"><label>自定义请求头（JSON，留空继承全局）</label>
         <textarea class="input" rows="3" v-model="nodeCfgForm.headersText" placeholder='{"User-Agent":"Mozilla/5.0 ..."}' style="font-family:var(--mono);font-size:12px"></textarea></div>
@@ -1937,7 +1954,7 @@ createApp({
     const nodeCfgDefaults = ref({});
     const nodeCfgForm = reactive({node_id:'', concurrency:null, per_domain_interval_ms:null,
       max_pages_per_run:null, max_db_docs:null, max_redis_docs:null, max_hot_cache:null, weight:null,
-      mode:'', proxy_group:'', headersText:'',
+      mode:'', proxy_group:'', headersText:'', allowHttp:'', allowExpiredCert:'',
       embMode:'inherit', embProvider:'local', embModel:'awaembedding-v1-flash', embThreads:null,
       embBaseUrl:'', embApiKey:'', embDim:null, embAutoDownload:true,
       shard_docs:null, embQuantize:'int8', embTruncate:null});
@@ -2266,6 +2283,13 @@ createApp({
       if(!n || !n.config) return {};
       try{ return typeof n.config==='string' ? JSON.parse(n.config) : n.config; }catch(e){ return {}; }
     }
+    // 节点卡片展示生效中的抓取策略（全局或独立覆盖后由心跳上报）
+    function nodePolicy(n){
+      const c = nodeCfg(n);
+      const http = c.allow_http === false ? '仅HTTPS' : 'HTTP→HTTPS';
+      const ssl = c.allow_expired_cert ? '过期SSL可抓' : '严格SSL';
+      return http + ' / ' + ssl;
+    }
     async function openNodeCfg(n){
       try{
         const d = await api('/admin/nodes/config?node_id='+encodeURIComponent(n.node_id));
@@ -2282,6 +2306,8 @@ createApp({
         nodeCfgForm.weight = o.weight ?? null;
         nodeCfgForm.mode = o.mode || '';
         nodeCfgForm.proxy_group = o.proxy_group || '';
+        nodeCfgForm.allowHttp = o.allow_http === true ? 'on' : (o.allow_http === false ? 'off' : '');
+        nodeCfgForm.allowExpiredCert = o.allow_expired_cert === true ? 'on' : (o.allow_expired_cert === false ? 'off' : '');
         nodeCfgForm.headersText = o.headers && Object.keys(o.headers).length ? JSON.stringify(o.headers, null, 2) : '';
         nodeCfgModels.value = (d.models && d.models.length ? d.models : (embeddingData.value.models || []))
           .map(m => m && m.spec ? m : {spec:m, downloaded:false});
@@ -2340,6 +2366,10 @@ createApp({
       }
       if(nodeCfgForm.mode) body.mode = nodeCfgForm.mode;
       if(nodeCfgForm.proxy_group) body.proxy_group = nodeCfgForm.proxy_group;
+      if(nodeCfgForm.allowHttp === 'on') body.allow_http = true;
+      else if(nodeCfgForm.allowHttp === 'off') body.allow_http = false;
+      if(nodeCfgForm.allowExpiredCert === 'on') body.allow_expired_cert = true;
+      else if(nodeCfgForm.allowExpiredCert === 'off') body.allow_expired_cert = false;
       if(nodeCfgForm.headersText.trim()){
         try{ body.headers = JSON.parse(nodeCfgForm.headersText); }
         catch(e){ toast('请求头不是合法 JSON','err'); return; }
@@ -2481,6 +2511,8 @@ createApp({
         const payload = { search: config.value.search, limits: config.value.limits,
           crawler_mode: config.value.crawler.mode, proxy_group: config.value.crawler.proxy_group,
           crawler_sitemap: !!config.value.crawler.sitemap,
+          allow_http: !!config.value.crawler.allow_http,
+          allow_expired_cert: !!config.value.crawler.allow_expired_cert,
           default_headers: config.value.crawler.default_headers, embedding: emb };
         const r = await api('/admin/config',{method:'PUT',body:JSON.stringify(payload)});
         toast(r.note || '已保存');

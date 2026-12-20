@@ -113,6 +113,8 @@ func New(cfg *config.Config, db *store.DB, cache store.Cache, nodeID string, pro
 		discoveredPages: map[string]int{},
 	}
 	c.fetcher.SetHostPolicy(c.domainAllowed)
+	c.fetcher.SetAllowHTTP(cfg.Crawler.AllowHTTP)
+	c.fetcher.SetAllowExpiredCert(cfg.Crawler.AllowExpiredCert)
 	c.frontier.setSink(c.writer)
 	// 瞬时待抓上限：与「表总行数上限」两道闸门，前者防积压冲爆，后者防历史行无限涨
 	c.frontier.SetMaxPending(cfg.Crawler.QueueCap())
@@ -196,6 +198,12 @@ func (c *Crawler) ProxyCount() int { return c.fetcher.ProxyCount() }
 
 // SetPerDomainIntervalMS 运行时调整同域请求间隔。
 func (c *Crawler) SetPerDomainIntervalMS(ms int) { c.fetcher.SetPerDomainIntervalMS(ms) }
+
+// SetAllowHTTP 运行时切换 HTTP 站点抓取开关。
+func (c *Crawler) SetAllowHTTP(v bool) { c.fetcher.SetAllowHTTP(v) }
+
+// SetAllowExpiredCert 运行时切换「允许证书过期站点」开关。
+func (c *Crawler) SetAllowExpiredCert(v bool) { c.fetcher.SetAllowExpiredCert(v) }
 
 type seedDef struct {
 	URL      string  `json:"url"`

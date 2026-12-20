@@ -343,6 +343,8 @@ func applyNodeOverride(db *store.DB, cfg *config.Config, cr *crawler.Crawler, ix
 		cr.SetInflightCap(cfg.Crawler.MaxInflightResolved())
 		cr.SetPerDomainIntervalMS(cfg.Crawler.PerDomainIntervalMS)
 		cr.SetMaxPages(cfg.Crawler.MaxPagesPerRun)
+		cr.SetAllowHTTP(cfg.Crawler.AllowHTTP)
+		cr.SetAllowExpiredCert(cfg.Crawler.AllowExpiredCert)
 		cr.SetProxies(loadProxies(db, cfg))
 	}
 	if ix != nil {
@@ -388,6 +390,16 @@ func watchNodeOverride(ctx context.Context, db *store.DB, cfg *config.Config, cr
 							}
 							if o.MaxPagesPerRun != nil {
 								cr.SetMaxPages(*o.MaxPagesPerRun)
+							}
+							if o.AllowHTTP != nil {
+								cr.SetAllowHTTP(*o.AllowHTTP)
+							} else {
+								cr.SetAllowHTTP(cfg.GlobalAllowHTTP())
+							}
+							if o.AllowExpiredCert != nil {
+								cr.SetAllowExpiredCert(*o.AllowExpiredCert)
+							} else {
+								cr.SetAllowExpiredCert(cfg.GlobalAllowExpiredCert())
 							}
 						}
 						if se != nil && o.MaxHotCache != nil && *o.MaxHotCache >= 0 {
@@ -476,6 +488,19 @@ func applyHeartbeatConfig(resp cluster.HeartbeatResp, cfg *config.Config, cr *cr
 	}
 	if o.MaxPagesPerRun != nil && *o.MaxPagesPerRun >= 0 {
 		cr.SetMaxPages(*o.MaxPagesPerRun)
+	}
+	// 先应用主节点下发的全局开关，再用本节点独立覆盖（若有）
+	if resp.AllowHTTP != nil {
+		cr.SetAllowHTTP(*resp.AllowHTTP)
+	}
+	if resp.AllowExpiredCert != nil {
+		cr.SetAllowExpiredCert(*resp.AllowExpiredCert)
+	}
+	if o.AllowHTTP != nil {
+		cr.SetAllowHTTP(*o.AllowHTTP)
+	}
+	if o.AllowExpiredCert != nil {
+		cr.SetAllowExpiredCert(*o.AllowExpiredCert)
 	}
 	emb := config.EmbeddingFrom(global, o)
 	b, _ := json.Marshal(emb)

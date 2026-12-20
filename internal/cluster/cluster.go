@@ -1347,7 +1347,11 @@ type HeartbeatResp struct {
 	OK              bool                    `json:"ok"`
 	Override        *config.NodeOverride    `json:"override"`
 	EmbeddingGlobal *config.EmbeddingConfig `json:"embedding_global"`
-	HeartbeatSec    int                     `json:"heartbeat_sec"`
+	// AllowHTTP / AllowExpiredCert 主节点全局抓取开关；节点无独立覆盖时继承，
+	// 有覆盖时以 Override 中的值为准。
+	AllowHTTP        *bool `json:"allow_http,omitempty"`
+	AllowExpiredCert *bool `json:"allow_expired_cert,omitempty"`
+	HeartbeatSec     int   `json:"heartbeat_sec"`
 	// Peers 集群节点表：节点间备份要求接收方能校验任意成员的签名
 	Peers []Peer `json:"peers,omitempty"`
 }

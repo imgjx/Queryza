@@ -70,6 +70,12 @@ crawler:
   # robots.txt 强制遵循：没有关闭开关。抓不到的（404/超时）视为放行，
   # 一旦站点给出明确规则就严格照办，站点点名 QueryzaBot 的段落同样生效。
   per_domain_interval_ms: 200   # 同域请求最小间隔，防 429；站点声明更大的 Crawl-delay 时以站点为准
+  # HTTP 站点抓取开关：true 允许纯 HTTP；false 只抓 HTTPS（HTTP 地址会先确认是否 301/302 到 HTTPS，
+  # 会跳转的按 HTTPS 抓取）。节点独立配置可覆盖，管理后台也可热切换。
+  allow_http: true
+  # SSL 过期证书站点：默认 false。仅放行「证书已过期」这一种情况；
+  # 证书不受信任、签名无效、域名不匹配等无效证书仍然一律拒绝。节点独立配置可覆盖。
+  allow_expired_cert: false
   seed_file: seeds/seeds.json
   # 常驻抓取：启动即抓，队列耗尽自动补种 / 重扫 sitemap 开下一轮，无需手动启动
   auto_start: true

@@ -32,6 +32,10 @@ type Config struct {
 	// embeddingBase 保存全局向量配置。节点选择「继承」时从这里恢复，
 	// 避免节点独立配置被反复覆盖后无法还原。
 	embeddingBase EmbeddingConfig
+	// 全局抓取安全开关（不受节点独立覆盖影响）：用于节点「继承」、心跳下发与配置展示。
+	crawlerBaseAllowHTTP        bool
+	crawlerBaseAllowExpiredCert bool
+	crawlerBaseSet              bool
 }
 
 type ServerConfig struct {
@@ -142,6 +146,15 @@ type CrawlerConfig struct {
 	// 站点 robots.txt 里的 Crawl-delay 更大时以站点声明为准（取两者最大值）。
 	PerDomainIntervalMS int               `yaml:"per_domain_interval_ms"`
 	DefaultHeaders      map[string]string `yaml:"default_headers"`
+
+	// AllowHTTP 是否允许抓取纯 HTTP 站点内容。默认开启；无论开关如何，
+	// 抓取 HTTP 地址前都会先跟随 301/302/307/308 看是否会跳转到 HTTPS，
+	// 会跳转的按 HTTPS 抓取。关闭后只抓 HTTPS 以及会跳转到 HTTPS 的 HTTP 地址。
+	AllowHTTP bool `yaml:"allow_http" json:"allow_http"`
+	// AllowExpiredCert 是否允许抓取 SSL/TLS 证书已过期的站点。默认关闭；
+	// 仅放行「证书已过期」一种情况，证书不受信任、签名无效、域名不匹配等
+	// 无效证书一律拒绝。
+	AllowExpiredCert bool `yaml:"allow_expired_cert" json:"allow_expired_cert"`
 
 	// ProxyEnabled 代理池总开关。默认关闭：即使配了 proxies/proxy_groups 也不会启用，
 	// 必须显式置 true。把「规避」从默认能力改成使用者主动决策。
@@ -297,6 +310,10 @@ type NodeOverride struct {
 	MaxPagesPerRun *int `yaml:"max_pages_per_run" json:"max_pages_per_run,omitempty"`
 	// ShardDocs 本节点单分片承载的文档上限；超限上报主节点拆片。0 表示继承全局
 	ShardDocs *int `yaml:"shard_docs" json:"shard_docs,omitempty"`
+	// AllowHTTP 本节点是否允许抓取纯 HTTP 站点；nil 继承全局
+	AllowHTTP *bool `yaml:"allow_http" json:"allow_http,omitempty"`
+	// AllowExpiredCert 本节点是否允许抓取证书过期站点；nil 继承全局
+	AllowExpiredCert *bool `yaml:"allow_expired_cert" json:"allow_expired_cert,omitempty"`
 	// Embedding 节点独立向量配置；nil 表示继承全局配置（共用 OpenAI 兼容服务）。
 	Embedding *NodeEmbedding `yaml:"embedding" json:"embedding,omitempty"`
 }
@@ -321,6 +338,7 @@ func defaults() *Config {
 		Crawler: CrawlerConfig{
 			Enabled: true, Mode: "targeted", TimeoutSec: 15, MaxDepth: 2, MaxPagesPerRun: 200,
 			Concurrency: 8, MaxInflight: 64, SeedFile: "seeds/seeds.json", PerDomainIntervalMS: 250,
+			AllowHTTP: true, AllowExpiredCert: false,
 			// 合规默认：不伪装 UA、不走代理、存全文；前两项必须使用者显式开启。
 			UAOverride: false, ProxyEnabled: false, SnippetOnly: false, SnippetOnlyLen: 480,
 			// 合规默认：站点 meta 摘要优先，没有才存正文前缀；要存全文必须显式确认。
@@ -435,6 +453,25 @@ func (c *Config) normalize() {
 		c.Embedding.BatchSize = 8
 	}
 	c.embeddingBase = c.Embedding
+	c.crawlerBaseAllowHTTP = c.Crawler.AllowHTTP
+	c.crawlerBaseAllowExpiredCert = c.Crawler.AllowExpiredCert
+	c.crawlerBaseSet = true
+}
+
+// GlobalAllowHTTP 返回全局 HTTP 抓取开关（不含节点独立覆盖）。
+func (c *Config) GlobalAllowHTTP() bool {
+	if c.crawlerBaseSet {
+		return c.crawlerBaseAllowHTTP
+	}
+	return c.Crawler.AllowHTTP
+}
+
+// GlobalAllowExpiredCert 返回全局「允许证书过期站点」开关（不含节点独立覆盖）。
+func (c *Config) GlobalAllowExpiredCert() bool {
+	if c.crawlerBaseSet {
+		return c.crawlerBaseAllowExpiredCert
+	}
+	return c.Crawler.AllowExpiredCert
 }
 
 // SetGlobalEmbedding 更新全局向量配置（管理后台保存时调用）。
@@ -547,6 +584,12 @@ func (c *Config) ApplyValues(o NodeOverride) {
 	if o.ProxyGroup != nil {
 		c.Crawler.ProxyGroup = *o.ProxyGroup
 	}
+	if o.AllowHTTP != nil {
+		c.Crawler.AllowHTTP = *o.AllowHTTP
+	}
+	if o.AllowExpiredCert != nil {
+		c.Crawler.AllowExpiredCert = *o.AllowExpiredCert
+	}
 	if o.Mode != nil {
 		c.Crawler.Mode = *o.Mode
 	}
@@ -598,6 +641,8 @@ func (c *Config) SelfConfig() map[string]interface{} {
 		"max_inflight":           c.Crawler.MaxInflightResolved(),
 		"per_domain_interval_ms": c.Crawler.PerDomainIntervalMS,
 		"max_pages_per_run":      c.Crawler.MaxPagesPerRun,
+		"allow_http":             c.Crawler.AllowHTTP,
+		"allow_expired_cert":     c.Crawler.AllowExpiredCert,
 		"proxy_group":            c.Crawler.ProxyGroup,
 		"proxy_count":            len(c.Crawler.Proxies),
 		"headers":                c.Crawler.DefaultHeaders,
@@ -637,6 +682,9 @@ type RuntimeConfig struct {
 	StoreMode       *string `json:"store_mode,omitempty"`
 	FullTextAck     *bool   `json:"full_text_ack,omitempty"`
 	QueueMaxPending *int    `json:"queue_max_pending,omitempty"`
+	// 抓取安全开关：HTTP 站点是否允许直接抓取、证书过期站点是否放行
+	AllowHTTP        *bool `json:"allow_http,omitempty"`
+	AllowExpiredCert *bool `json:"allow_expired_cert,omitempty"`
 }
 
 func (c *Config) ApplyRuntimeJSON(s string) error {
@@ -713,6 +761,16 @@ func (c *Config) ApplyRuntimeJSON(s string) error {
 	}
 	if rc.QueueMaxPending != nil && *rc.QueueMaxPending >= 0 {
 		c.Crawler.QueueMaxPending = *rc.QueueMaxPending
+	}
+	if rc.AllowHTTP != nil {
+		c.Crawler.AllowHTTP = *rc.AllowHTTP
+		c.crawlerBaseAllowHTTP = *rc.AllowHTTP
+		c.crawlerBaseSet = true
+	}
+	if rc.AllowExpiredCert != nil {
+		c.Crawler.AllowExpiredCert = *rc.AllowExpiredCert
+		c.crawlerBaseAllowExpiredCert = *rc.AllowExpiredCert
+		c.crawlerBaseSet = true
 	}
 	return nil
 }
@@ -798,13 +856,17 @@ func mergeJSONFields(dst, src interface{}, changed map[string]json.RawMessage) {
 
 func (c *Config) RuntimeJSON() string {
 	base := c.embeddingBase
+	allowHTTP := c.GlobalAllowHTTP()
+	allowExpired := c.GlobalAllowExpiredCert()
 	rc := RuntimeConfig{
 		Search: &c.Search, Limits: &c.Limits, Embedding: &base,
 		CrawlerMode: &c.Crawler.Mode, ProxyGroup: &c.Crawler.ProxyGroup,
 		Proxies: c.Crawler.Proxies, ProxyGroups: c.Crawler.ProxyGroups,
 		Concurrency:    &c.Crawler.Concurrency,
 		CrawlerEnabled: &c.Crawler.Enabled, CrawlerSitemap: &c.Crawler.Sitemap,
-		DefaultHeaders: c.Crawler.DefaultHeaders,
+		DefaultHeaders:   c.Crawler.DefaultHeaders,
+		AllowHTTP:        &allowHTTP,
+		AllowExpiredCert: &allowExpired,
 	}
 	b, _ := json.Marshal(rc)
 	return string(b)

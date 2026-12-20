@@ -353,7 +353,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	global := s.cfg.GlobalEmbedding()
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "override": ov, "embedding_global": global,
-		"heartbeat_sec": s.cfg.Cluster.HeartbeatSec,
+		"allow_http":         s.cfg.GlobalAllowHTTP(),
+		"allow_expired_cert": s.cfg.GlobalAllowExpiredCert(),
+		"heartbeat_sec":      s.cfg.Cluster.HeartbeatSec,
 		// 节点表随心跳下发：接收方要能验证任意节点发起的备份请求
 		"peers": s.master.PeerList(),
 	})
