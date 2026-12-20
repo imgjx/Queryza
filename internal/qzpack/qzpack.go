@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -43,7 +44,9 @@ func validPath(path string) bool {
 }
 
 // Writer 流式写 QZPACK 文件：key 必须严格递增（调用方先排序）。
-// 实际写入 <path>.tmp.<pid>.<seq>，Finish 时原子替换到 path。
+// 实际写入目标同目录下的 .qzpack.tmp.<pid>.<nanotime>.<seq>（避免长文件名
+// 拼接后缀超过 NAME_MAX，也保证 rename 在同一文件系统内原子替换），
+// Finish 时原子替换到 path。
 // Writer 非并发安全，请由单个 goroutine 顺序调用 Add/Finish。
 type Writer struct {
 	w         *C.qzpack_writer
@@ -64,10 +67,16 @@ func OpenWriter(path string, blockSize int) (*Writer, error) {
 	}
 	var w *C.qzpack_writer
 	var tmp string
+	bs := blockSize
+	if bs > math.MaxInt32 {
+		bs = math.MaxInt32 // 防 int -> C.int 截断成负数或意外小值
+	}
+	dir := filepath.Dir(path)
+	base := fmt.Sprintf(".qzpack.tmp.%d.%d", os.Getpid(), time.Now().UnixNano())
 	for attempt := 0; attempt < 8 && w == nil; attempt++ {
-		tmp = fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
+		tmp = filepath.Join(dir, fmt.Sprintf("%s.%d", base, atomic.AddUint64(&tmpSeq, 1)))
 		cp := C.CString(tmp)
-		w = C.qzpack_writer_open(cp, C.int(blockSize))
+		w = C.qzpack_writer_open(cp, C.int(bs))
 		C.free(unsafe.Pointer(cp))
 	}
 	if w == nil {
@@ -226,8 +235,8 @@ func (r *Reader) Size() int64 {
 
 // BloomMaybe 仅 Bloom 过滤判断（调试/统计用），true 表示「可能存在」。
 func (r *Reader) BloomMaybe(key []byte) bool {
-	if r == nil || len(key) == 0 {
-		return false
+	if r == nil || len(key) == 0 || len(key) > math.MaxInt32 {
+		return false // 超过写端 2GiB key 上限，合法文件中不可能存在
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -242,9 +251,6 @@ func (r *Reader) Get(key []byte) ([]byte, bool, error) {
 	if r == nil {
 		return nil, false, errors.New("qzpack: reader 为空")
 	}
-	if len(key) == 0 {
-		return nil, false, nil
-	}
 	if len(key) > math.MaxInt32 {
 		return nil, false, errors.New("qzpack: key 超过 2GiB 上限")
 	}
@@ -252,6 +258,9 @@ func (r *Reader) Get(key []byte) ([]byte, bool, error) {
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, false, errors.New("qzpack: reader 已关闭")
+	}
+	if len(key) == 0 {
+		return nil, false, nil
 	}
 	var vp unsafe.Pointer
 	var vl C.int
@@ -291,8 +300,10 @@ func (r *Reader) Scan(start, end []byte, limit int) ([]Entry, error) {
 	if end != nil && len(end) == 0 {
 		return nil, nil
 	}
-	if limit > math.MaxInt32 {
-		limit = math.MaxInt32 // 防 C.int 截断成负数后被当作“不限”
+	if limit <= 0 {
+		limit = 0 // C 侧 0 表示不限；避免超大负 int 经 C.int 截断后变成正数上限
+	} else if limit > math.MaxInt32 {
+		limit = math.MaxInt32
 	}
 	var sp, ep unsafe.Pointer
 	if len(start) > 0 {
@@ -310,15 +321,24 @@ func (r *Reader) Scan(start, end []byte, limit int) ([]Entry, error) {
 		}
 		return nil, errors.New("qzpack: 扫描失败（文件损坏或 IO 错误）")
 	}
-	if n == 0 || out == nil {
+	if n == 0 {
+		if out != nil {
+			C.qzpack_free(out) // 防御：无结果时不应带缓冲区返回
+		}
 		return nil, nil
 	}
-	if outlen <= 0 {
-		C.qzpack_free(out)
+	if out == nil || outlen <= 0 {
+		if out != nil {
+			C.qzpack_free(out)
+		}
 		return nil, errors.New("qzpack: 扫描结果编码损坏")
 	}
 	defer C.qzpack_free(out)
 	buf := C.GoBytes(out, outlen)
+	// 每条结果最少 8 字节帧（klen/vlen 两个 uint32），先校验再分配，防伪造 n 造成巨量切片分配
+	if int64(n) > int64(len(buf))/8 {
+		return nil, errors.New("qzpack: 扫描结果编码损坏")
+	}
 	entries := make([]Entry, 0, int(n))
 	pos := 0
 	for len(entries) < int(n) {

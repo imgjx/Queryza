@@ -53,13 +53,14 @@ func TestBloomAlignmentAllSmallCounts(t *testing.T) {
 
 func listTmp(t *testing.T, dir, base string) []string {
 	t.Helper()
+	_ = base
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out []string
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), base+".tmp.") {
+		if strings.Contains(e.Name(), ".qzpack.tmp.") {
 			out = append(out, e.Name())
 		}
 	}

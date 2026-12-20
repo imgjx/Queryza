@@ -14,7 +14,9 @@ extern "C" {
  *   [数据块]*  每块 = uint32 len | uint32 crc32c | payload
  *              payload = varint count + 逐条 (varint sharedPrefix, varint suffixLen,
  *                        varint vlen, key suffix, value)
- *              块内 key 按字典序，前缀压缩；块目标大小默认 4KB。
+ *              块内 key 按字典序，前缀压缩；块目标大小默认 4KB；
+ *              单块记录数上限 4096（写端每块最多 512 条，超过即刷块）；
+ *              单条 key/value 长度上限 INT_MAX（与 API int 一致）。
  *   [索引块]   = uint32 len | uint32 crc32c | payload
  *              payload = varint count + 逐块 (varint klen, 首 key, varint offDelta, varint len)
  *   [Bloom]    = uint32 len | uint32 crc32c | 位图（每 key 10 bit / 7 路，长度由 keyCount 唯一决定）

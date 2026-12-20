@@ -23,6 +23,12 @@ const uint32_t kVersion = 1;
 const size_t kFooterSize = 68;
 const int kBloomBitsPerKey = 10;
 const int kBloomHashes = 7;
+// 单块记录数上限：写端每块最多 512 条（超过即刷块），这里留 8 倍余量。
+// 限制恶意 block payload 用极小记录堆出海量 std::string 造成内存放大。
+const uint64_t kMaxBlockRecords = 4096;
+// 单条 key/value 长度上限与 C/Go API 的 int 上限一致（2GiB-1）：
+// 超限数据不可能由写端产生，读端提前拒绝，避免为不可返回的字段分配巨量内存。
+const uint64_t kMaxFieldLen = (uint64_t)std::numeric_limits<int>::max();
 
 // ---------- CRC32C（Castagnoli，软件表；局部静态变量线程安全初始化） ----------
 struct Crc32cTable {
@@ -142,18 +148,21 @@ bool decodeBlock(const uint8_t* p, size_t n, std::vector<std::pair<std::string, 
   // 每条记录至少 3 个 varint 字节（shared/slen/vlen），先按剩余字节收紧上限，
   // 防伪造巨量 count 空转与内存放大
   if (cnt > (uint64_t)(n - pos) / 3) return false;
+  if (cnt > kMaxBlockRecords) return false;
   out.clear();
-  out.reserve((size_t)std::min<uint64_t>(cnt, 4096));
+  out.reserve((size_t)std::min<uint64_t>(cnt, 512));
   std::string prev;
   for (uint64_t i = 0; i < cnt; i++) {
     uint64_t shared = 0, slen = 0, vlen = 0;
     if (!getVarint(p, n, pos, shared) || !getVarint(p, n, pos, slen) || !getVarint(p, n, pos, vlen))
       return false;
     if (shared > (uint64_t)prev.size()) return false;
+    if (slen > kMaxFieldLen || shared > kMaxFieldLen - slen) return false;
     if (slen > (uint64_t)(n - pos)) return false;
     std::string k = prev.substr(0, (size_t)shared);
     k.append((const char*)p + pos, (size_t)slen);
     pos += (size_t)slen;
+    if (vlen > kMaxFieldLen) return false;
     if (vlen > (uint64_t)(n - pos)) return false;
     std::string v((const char*)p + pos, (size_t)vlen);
     pos += (size_t)vlen;
@@ -180,7 +189,7 @@ struct qzpack_writer {
   uint64_t off = 0;
 
   std::vector<std::pair<std::string, std::string>> cur;
-  size_t curBytes = 0;
+  uint64_t curBytes = 0;
   std::string lastKey;
   bool hasLast = false;
 
@@ -306,6 +315,7 @@ qzpack_writer* qzpack_writer_open(const char* path, int block_target) {
 int qzpack_writer_add(qzpack_writer* w, const void* key, int klen, const void* val, int vlen) {
   if (!w || !w->fp || w->finished || w->failed) return -1;
   if (!key || klen <= 0 || vlen < 0 || (vlen > 0 && !val)) return -1;
+  if (w->keyCount >= (1ULL << 30)) return -1; // 与 footer/打开校验上限一致，避免写完再失败
   try {
     std::string k((const char*)key, (size_t)klen);
     std::string v;
@@ -315,9 +325,9 @@ int qzpack_writer_add(qzpack_writer* w, const void* key, int klen, const void* v
     w->hasLast = true;
     w->hashes.push_back(keyHashes(k.data(), k.size()));
     w->keyCount++;
-    w->curBytes += k.size() + v.size() + 8;
+    w->curBytes += (uint64_t)k.size() + (uint64_t)v.size() + 8;
     w->cur.emplace_back(std::move(k), std::move(v));
-    if (w->curBytes >= (size_t)w->blockTarget || w->cur.size() >= 512) {
+    if (w->curBytes >= (uint64_t)w->blockTarget || w->cur.size() >= 512) {
       if (!w->flushBlock()) {
         w->failed = true;
         return -1;
@@ -543,12 +553,13 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
       return bad("bad index count");
     // 每条索引至少 4 字节（klen≥1 + key≥1 + dOff≥1 + blen≥1）：先挡住巨量计数防 OOM / 白跑
     if (cnt > (uint64_t)indexLen / 4 + 1) return bad("bad index count");
-    r->index.reserve((size_t)std::min<uint64_t>(cnt, 1u << 20));
+    r->index.reserve((size_t)std::min<uint64_t>(cnt, 4096));
     uint64_t off = 0, prevEnd = 0;
     std::string prevKey;
     for (uint64_t i = 0; i < cnt; i++) {
       uint64_t klen = 0, dOff = 0, blen = 0;
-      if (!getVarint(payload, indexLen, pos, klen) || klen == 0) return bad("bad index entry");
+      if (!getVarint(payload, indexLen, pos, klen) || klen == 0 || klen > kMaxFieldLen)
+        return bad("bad index entry");
       if (klen > (uint64_t)(indexLen - pos)) return bad("bad index entry");
       std::string key((const char*)payload + pos, (size_t)klen);
       pos += (size_t)klen;
@@ -622,9 +633,10 @@ int qzpack_bloom_maybe(qzpack_reader* r, const void* key, int klen) {
 }
 
 int qzpack_get(qzpack_reader* r, const void* key, int klen, void** val, int* vlen) {
+  // 只要输出指针有效就先清零：任何错误路径调用方都能安全 free(NULL)
+  if (val) *val = nullptr;
+  if (vlen) *vlen = 0;
   if (!r || !key || klen <= 0 || !val || !vlen) return -1;
-  *val = nullptr;
-  *vlen = 0;
   try {
     const char* k = (const char*)key;
     if (!r->bloomMaybe(k, (size_t)klen)) return 0;
@@ -668,9 +680,9 @@ int qzpack_get(qzpack_reader* r, const void* key, int klen, void** val, int* vle
 
 int qzpack_scan(qzpack_reader* r, const void* start, int startlen, const void* end, int endlen,
                 int limit, void** out, int* outlen) {
+  if (out) *out = nullptr;
+  if (outlen) *outlen = 0;
   if (!r || !out || !outlen) return -1;
-  *out = nullptr;
-  *outlen = 0;
   if (startlen < 0 || endlen < 0) return -1;
   if ((!start && startlen > 0) || (!end && endlen > 0)) return -1;
   try {
@@ -694,6 +706,8 @@ int qzpack_scan(qzpack_reader* r, const void* start, int startlen, const void* e
     int n = 0;
     bool stopped = false;
     for (; bi < r->index.size() && !stopped; bi++) {
+      // 下一块首 key 已到上界，整块都不在区间内，无需加载/校验该块
+      if (hasEnd && r->index[bi].firstKey >= e) break;
       if (!r->loadBlock(bi)) return -1; // fail-closed：不返回静默截断的结果
       const auto& recs = r->cachedRecs; // 指向当前块缓存，下一次 loadBlock 前有效
       for (const auto& kv : recs) {
@@ -713,6 +727,10 @@ int qzpack_scan(qzpack_reader* r, const void* start, int startlen, const void* e
         putU32(buf, (uint32_t)kv.second.size());
         buf.append(kv.second);
         n++;
+        if (limit > 0 && n >= limit) {
+          stopped = true;
+          break;
+        }
       }
     }
     if (n == 0) return 0; // 无命中：不分配缓冲区
