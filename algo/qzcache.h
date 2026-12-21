@@ -28,6 +28,11 @@ int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen
  * 任何失败路径都会把有效的 *out 与 *outlen 清零，调用方可安全 qzcache_freebuf(*out)。 */
 int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen);
 int qzcache_del(qzcache* c, const void* key, int klen);
+/*
+ * 刷新已存在键的过期时间与最近访问时间，不读取/不覆盖值；ttl_ms<=0 表示改为永不过期。
+ * 存在且有效返回 1，不存在或已过期返回 0（过期条目惰性清理），参数非法/错误 -1。
+ */
+int qzcache_touch(qzcache* c, const void* key, int klen, long long ttl_ms);
 
 /*
  * 固定窗口计数器：返回自增后的值。若键不存在或已过期则从 1 开始，并按 ttl_ms 设定过期。

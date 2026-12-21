@@ -68,7 +68,9 @@ func OpenWriter(path string, blockSize int) (*Writer, error) {
 	var w *C.qzpack_writer
 	var tmp string
 	bs := blockSize
-	if bs > math.MaxInt32 {
+	if bs <= 0 {
+		bs = 0 // 交给 C 侧使用默认 4096；同时避免负值经 C.int 截断成意外正值
+	} else if bs > math.MaxInt32 {
 		bs = math.MaxInt32 // 防 int -> C.int 截断成负数或意外小值
 	}
 	dir := filepath.Dir(path)

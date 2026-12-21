@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,6 +75,30 @@ func TestMemCacheHotQueryEvict(t *testing.T) {
 	}
 }
 
+// 同一键上混合调用不同接口不应产生数据竞争（配合 -race 验证）。
+func TestMemCacheMixedAPIConcurrency(t *testing.T) {
+	c := NewMemCache()
+	defer c.Close()
+	ctx := context.Background()
+	ck := "k"
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				_ = c.SetJSON(ctx, ck, []byte("v"), time.Millisecond)
+				_, _ = c.GetJSON(ctx, ck)
+				_, _ = c.IncrWithTTL(ctx, ck, time.Millisecond)
+				c.HotQueryPut(ctx, "n", ck, []byte("h"), 5)
+				_, _ = c.HotQueryGet(ctx, "n", ck)
+				_ = c.HotQueryCount(ctx, "n")
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
 func TestMemCacheZTrim(t *testing.T) {
 	c := NewMemCache()
 	defer c.Close()
@@ -89,7 +114,8 @@ func TestMemCacheZTrim(t *testing.T) {
 }
 
 func TestNormalizeCacheEngine(t *testing.T) {
-	if NormalizeCacheEngine("") != "memory" || NormalizeCacheEngine("redis") != "redis" || NormalizeCacheEngine("xx") != "memory" {
+	if NormalizeCacheEngine("") != "qzcache" || NormalizeCacheEngine("redis") != "redis" ||
+		NormalizeCacheEngine("memory") != "memory" || NormalizeCacheEngine("xx") != "qzcache" {
 		t.Fatal("引擎归一化不符合预期")
 	}
 }

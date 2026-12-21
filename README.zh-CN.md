@@ -1,8 +1,8 @@
 # Queryza
 
-分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL**，缓存默认**进程内内存**、Redis 可选，管理后台 Vue 3。
+分布式全文搜索引擎，对外以 HTTP API 提供服务。主程序与编排 Go，排序算法与 **Transformer 推理内核** C++（cgo 静态链接 `libqzalgo.a`），存储 **MySQL 或 PostgreSQL**，内置数据格式与默认缓存为 **QZPACK / QZCACHE**（memory / Redis 可选），管理后台 Vue 3。
 
-当前版本 **v0.1.5**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
+当前版本 **v0.1.7**，聚焦**文本搜索**（关键词 + 可选向量混合），单端口对外，支持单机与集群部署（节点类型：`master` / `node` / `db`）。管理后台提供**中英文**界面，按浏览器语言自动选择。
 
 > ⚠️ **先把话说清楚**：本项目按 [MIT 许可](LICENSE)发布，使用、修改、分发都**不需要先同意什么**，也不需要读完任何文档。[使用政策](USAGE-POLICY.md) 是作者对预期用途的声明，**不是许可条件**；[免责声明](DISCLAIMER.md) 展开许可证里的免责条款。本项目**不提供任何抓取数据、不运营任何公开实例**，抓什么、抓多少、抓到的内容怎么用，责任全部在使用者。
 
@@ -19,7 +19,7 @@
 | 遵循 robots.txt | **强制** | 没有关闭开关。抓不到（404/超时）视为放行；站点点名 `QueryzaBot` 的段落同样生效 |
 | 抓取间隔 | 取较大值 | `max(per_domain_interval_ms, 站点 Crawl-delay)`，全局 400ms 不会盖掉站点声明的 5s |
 | 代理池 | **关闭** | 配了 `proxies` / `proxy_groups` 也不生效，必须显式 `proxy_enabled: true` |
-| UA 覆盖 | **关闭** | 默认固定 `QueryzaBot/0.1.5 (+仓库地址)`；要伪装必须显式 `ua_override: true` 并给出 UA 池 |
+| UA 覆盖 | **关闭** | 默认固定 `QueryzaBot/0.1.7 (+仓库地址)`；要伪装必须显式 `ua_override: true` 并给出 UA 池 |
 | 正文入库 | **存摘要** | `store_mode: auto`：站点用 meta 声明了摘要就原样存站点给的，没有才存正文前缀（480 字）；要存全文必须显式 `full_text_ack: true` |
 | 瞬时并发 | **64** | `max_inflight` 是硬天花板，实际生效 `min(concurrency, max_inflight)`；后台把并发调到 500 也不会突破 |
 
@@ -72,7 +72,7 @@
              └───┬────┘    └───┬────┘    └───┬────┘
                  └─────────────┼─────────────┘
                         MySQL（正排/倒排/元数据/副本归属）
-                        缓存：进程内内存（默认）/ Redis（可选）
+                        缓存：QZCACHE（默认）/ memory / Redis（可选）
 
 域名 → 节点 是多对多：一个域名可在 N 个节点各存一份（replica_factor），
 但检索只向「主副本」要结果，副本平时不参与召回，仅用于故障接管。
@@ -82,7 +82,8 @@
 - **域名多副本**：每个域名分配 `replica_factor` 个节点（默认 1），其中一个为**主副本**，负责抓取与入库；检索只向主副本要结果，避免同一文档被多节点重复召回。
 - **故障接管**：主副本离线时，主节点先到持有该域名副本的节点代查（对调用方无感），心跳超时后自动把副本提为主副本。
 - **再均衡**：新节点加入后，把主副本从最忙的节点挪一部分给最闲的节点，同时补齐副本数。
-- **冷热分离**：冷数据落数据库；缓存只放临时数据——热搜词、短 TTL 查询结果与**热门查询缓存**（一天内被搜到 ≥3 次的查询结果被动转入保活缓存，超过 `limits.max_hot_cache` 按「最久没人查」淘汰，支持节点独立配置）。缓存永远不做数据库的替代，全量数据只在数据库里。默认用进程内内存实现，单机不需要额外运维 Redis；多节点共享热缓存时才切 `cache.engine: redis`。
+- **冷热分离**：冷数据落数据库；缓存只放临时数据——热搜词、短 TTL 查询结果与**热门查询缓存**（一天内被搜到 ≥3 次的查询结果被动转入保活缓存，超过 `limits.max_hot_cache` 按「最久没人查」淘汰，支持节点独立配置）。缓存永远不做数据库的替代，全量数据只在数据库里。默认使用 QZCACHE（自研 cgo 嵌入式缓存：分片锁、条目 TTL、前缀 LRU），单机不需要额外运维 Redis；可选 `memory` 简单 map，多节点共享热缓存时才切 `cache.engine: redis`。
+- **自研数据层（默认 QZPACK & QZCACHE）**：QZPACK 是超大文件只读 KV 数据格式（前缀压缩块、块索引、Bloom 过滤器、CRC32C 校验、mmap 读取，写入走临时文件原子替换）；QZCACHE 是默认缓存引擎（cgo，分片哈希 + 每分片 LRU + 条目 TTL + 前缀淘汰 + 热词 zset）。两者均为 C++17 并静态链接进主程序。
 - **常驻抓取**：服务启动即抓、永不自停（`crawler.auto_start` 默认开）。队列耗尽后自动补种、重扫 sitemap（每 10 分钟）并开下一轮；`max_pages_per_run` 是「每轮上限」，轮间冷却 30 秒。
 - **节点鉴权**：节点与主节点之间的 `/internal/*` 接口全部走 HMAC-SHA256 签名，密钥一节点一把，未注册或已禁用的节点直接 403。
 - **中心调度单点**：主节点负责节点注册、心跳、域名分配与检索 fan-out；主节点不可用时集群无法调度（设计如此，后续可加主备）。
@@ -210,7 +211,7 @@ nodes:
 ```
 cmd/queryza/          程序入口（角色、参数、依赖装配）
 internal/config/      配置加载 + 节点级覆盖 + 运行时热更新
-internal/store/       逻辑表结构（唯一定义）+ 多方言 DDL、SQL 方言重写、连接、缓存（内存/Redis）
+internal/store/       逻辑表结构（唯一定义）+ 多方言 DDL、SQL 方言重写、连接、缓存（QZCACHE/memory/Redis）
 internal/backup/      节点间数据备份：导出/导入、策略与自动调度
 internal/algo/        cgo 封装 C++ 算法
 internal/embedding/   模型目录、Hub 下载、分词器、权重解析、推理、Provider 管理
@@ -232,7 +233,7 @@ configs/config.pgsql.yaml  PostgreSQL 示例配置
 - Go 1.21+
 - **g++（C++17）**：Transformer 前向内核是 C++ 实现（`algo/qztfm.cpp`），通过 **cgo 静态链接**进 `algo/libqzalgo.a`，再链进主程序。构建机必须有 g++，产出的二进制运行时不依赖 C++ 动态库。
 - 存储：**MySQL 8 / MariaDB 10.5+** 或 **PostgreSQL 13+**（`database.engine: mysql | pgsql`）
-- Redis（**可选**；默认进程内缓存，只有配 `cache.engine: redis` 才需要）
+- Redis（**可选**；默认 QZCACHE 已内置，无需额外服务，只有配 `cache.engine: redis` 才需要）
 - 本地向量模型不需要额外运行时（推理内核已静态链接进二进制），每个模型约 200 MB 磁盘
 
 ## 安装（预编译包）
@@ -240,8 +241,8 @@ configs/config.pgsql.yaml  PostgreSQL 示例配置
 从 [Releases](https://github.com/imgjx/Queryza/releases) 下载 `queryza-<version>-linux-amd64.tar.gz`：
 
 ```bash
-tar -xzf queryza-0.1.5-linux-amd64.tar.gz
-cd queryza-0.1.5-linux-amd64
+tar -xzf queryza-0.1.7-linux-amd64.tar.gz
+cd queryza-0.1.7-linux-amd64
 
 # 准备依赖：MySQL/MariaDB（或 PostgreSQL）；Redis 仅在 cache.engine=redis 时需要
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -570,13 +571,13 @@ curl http://master:8080/api/v1/admin/backup -H "Authorization: Bearer $TOKEN"
 |---|---|
 | `server.admin_path_random` | 为 true 时启动随机生成 admin 路径 |
 | `database.engine` | `mysql` 或 `pgsql`，决定方言与建表语句；db 节点据此声明承载哪种库 |
-| `cache.engine` | `memory`（默认，进程内）或 `redis`；Redis 连不上会自动降级为内存而不是退出 |
+| `cache.engine` | `qzcache`（默认，自研嵌入式 QZCACHE）、`memory`（简单 map）或 `redis`；Redis 不可用或初始化失败会依次降级到 QZCACHE / memory，而不是退出 |
 | `cluster.peer_addr` | 本节点对外可直连的地址/域名，节点间备份用它当推送目标；空则回退 `advertise_addr` |
 | `backup.auto` | **默认 false**。打开后按 `interval_sec` 自动互备；手动触发始终可用 |
 | `backup.target_node` / `domains` / `max_docs` | 固定目标节点 / 限定域名 / 单次推送文档上限（默认 50000） |
 | `crawler.mode` | `targeted` 只抓种子站点、关闭域名自发现；`full` 全网扩散 |
 | `crawler.default_headers` | 全局默认请求头；`nodes.<id>.headers` 可按节点覆盖。UA 不在此处设置 |
-| `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.1.5` |
+| `crawler.ua_override` | **默认 false**。开启后才轮询 `user_agents`，否则一律用 `QueryzaBot/0.1.7` |
 | `crawler.proxy_enabled` | **默认 false**。代理池总开关，关闭时配了代理也不用 |
 | `crawler.proxy_group` | 代理组名；代理列表存 `system_config.proxy_groups`（JSON），仅在 `proxy_enabled: true` 时生效 |
 | `crawler.store_mode` | 正文入库策略：`auto`（默认，站点 meta 摘要优先）/ `snippet`（只存前缀）/ `full`（存全文） |

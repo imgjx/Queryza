@@ -15,9 +15,8 @@ type Scored struct {
 
 // Cache 是查询缓存与计数器的统一接口。
 //
-// 默认实现是进程内内存（MemCache）：单机部署不该为了一个 60 秒的查询缓存
-// 去额外运维一个 Redis。Redis 仍然保留，配 `cache.engine: redis` 即可切回，
-// 多节点共享热缓存、跨重启保留热词时才有必要。
+// 默认实现是 QZCACHE（自研 cgo 分片缓存）：进程内、无需额外运维 Redis。
+// memory（简单 map）与 redis（多节点共享热缓存）仍可通过 cache.engine 选择。
 //
 // 注意：缓存里只放「查询结果」与「计数」，不是数据库的替代品。
 // 任何数据丢了都能从存储层重算，所以内存实现不需要持久化。
@@ -42,7 +41,7 @@ type Cache interface {
 	ZTrim(ctx context.Context, key string, max int64)
 	ZRevAll(ctx context.Context, key string, n int) ([]Scored, error)
 
-	// Kind 返回实现名（memory / redis），后台展示与排障用。
+	// Kind 返回实现名（qzcache / memory / redis），后台展示与排障用。
 	Kind() string
 	Close() error
 }
@@ -50,16 +49,16 @@ type Cache interface {
 // CacheConfig 缓存后端选择。放在 store 包而不是 config 包，
 // 是为了让 OpenCache 一个函数就能拿到全部参数，调用方不必关心分支。
 type CacheConfig struct {
-	Engine   string // memory | redis
+	Engine   string // qzcache | memory | redis
 	Addr     string
 	Password string
 	DB       int
 	PoolSize int
 }
 
-// OpenCache 按配置打开缓存。默认（engine 为空或 memory）用进程内 map 实现，
-// 永远成功；qzcache 用自研 cgo 分片缓存（同样进程内，多分片低竞争）；
-// redis 连不上时返回错误，由调用方决定是降级还是退出。
+// OpenCache 按配置打开缓存。默认（engine 为空）用自研 QZCACHE（cgo 分片缓存），
+// 进程内多分片低竞争；memory 用简单进程内 map；redis 连不上时返回错误，
+// 由调用方决定是降级还是退出。
 func OpenCache(c CacheConfig) (Cache, error) {
 	switch NormalizeCacheEngine(c.Engine) {
 	case "redis":
@@ -68,26 +67,28 @@ func OpenCache(c CacheConfig) (Cache, error) {
 			return nil, err
 		}
 		return rc, nil
-	case "qzcache":
+	case "memory":
+		return NewMemCache(), nil
+	default:
 		qc := NewQZCache()
 		if qc.c == nil {
 			return nil, errors.New("cache: 初始化 qzcache 失败")
 		}
 		return qc, nil
-	default:
-		return NewMemCache(), nil
 	}
 }
 
-// NormalizeCacheEngine 归一化缓存引擎名，未知值一律回落到 memory。
-// 支持 memory / redis / qzcache（别名 custom、cgo、embedded）。
+// NormalizeCacheEngine 归一化缓存引擎名，默认（空或未知值）回落到 qzcache。
+// 支持 qzcache（别名 custom、cgo、embedded）/ memory / redis。
 func NormalizeCacheEngine(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "redis":
 		return "redis"
+	case "memory":
+		return "memory"
 	case "qzcache", "custom", "cgo", "embedded":
 		return "qzcache"
 	default:
-		return "memory"
+		return "qzcache"
 	}
 }

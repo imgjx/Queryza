@@ -111,15 +111,20 @@ func main() {
 		log.Printf("警告: %s", w)
 	}
 
-	// 缓存后端：默认进程内内存，配 cache.engine: redis 才连 Redis。
-	// Redis 连不上时降级到内存而不是直接退出——缓存里有数据都能重算，不该成为单点。
+	// 缓存后端：默认 QZCACHE（自研嵌入式分片缓存），可选 memory / redis。
+	// 配置的后端不可用时逐级降级（qzcache -> memory）而不是直接退出——
+	// 缓存里的数据都能从存储层重算，不该成为单点。
 	cEngine, cAddr, cPass, cDB, cPool := cfg.CacheEndpoint()
 	cache, err := store.OpenCache(store.CacheConfig{
 		Engine: cEngine, Addr: cAddr, Password: cPass, DB: cDB, PoolSize: cPool,
 	})
 	if err != nil {
-		log.Printf("警告: Redis 不可用，降级为内存缓存: %v", err)
-		cache, _ = store.OpenCache(store.CacheConfig{Engine: "memory"})
+		log.Printf("警告: 缓存后端 %s 不可用，降级为 qzcache: %v", cEngine, err)
+		cache, err = store.OpenCache(store.CacheConfig{Engine: "qzcache"})
+		if err != nil {
+			log.Printf("警告: qzcache 不可用，降级为 memory: %v", err)
+			cache, _ = store.OpenCache(store.CacheConfig{Engine: "memory"})
+		}
 	}
 	log.Printf("缓存后端: %s", cache.Kind())
 

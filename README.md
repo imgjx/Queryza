@@ -1,8 +1,8 @@
 # Queryza
 
-A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels** (cgo, statically linked `libqzalgo.a`), **MySQL or PostgreSQL** for storage, an **in-process cache by default** with Redis optional, Vue 3 for the admin console.
+A distributed full-text search engine that exposes a single HTTP API. Go for the service and orchestration, C++ for the ranking algorithms **and the transformer inference kernels** (cgo, statically linked `libqzalgo.a`), **MySQL or PostgreSQL** for storage, **QZPACK / QZCACHE** as the built-in data format and default cache engine (memory / Redis optional), Vue 3 for the admin console.
 
-Current version **v0.1.5**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
+Current version **v0.1.7**. Focused on **text search** (keyword + optional vector hybrid), a single public port, running standalone or as a cluster (node roles: `master` / `node` / `db`). The admin console ships in **English and Chinese** and picks the language automatically from the browser.
 
 > ⚠️ **Up front**: this project is released under the [MIT license](LICENSE) — using, modifying and redistributing it **requires no acceptance of anything**, and no reading of any document. [USAGE-POLICY.md](USAGE-POLICY.md) is the author's statement of intended use, **not a license condition**; [DISCLAIMER.md](DISCLAIMER.md) expands the warranty disclaimer in the license. This project **ships no crawled data and operates no public instance**. What you crawl, how much you crawl, and what you do with it is entirely your responsibility.
 
@@ -19,7 +19,7 @@ These defaults are **deliberately tight**: evasion is a decision the operator ha
 | Follow robots.txt | **mandatory** | No off switch. A missing/failing robots.txt (404 / timeout) is treated as allow; a `QueryzaBot` section is honoured as well as `*` |
 | Crawl interval | larger of the two | `max(per_domain_interval_ms, site Crawl-delay)` — a global 400 ms never overrides a site's declared 5 s |
 | Proxy pool | **off** | `proxies` / `proxy_groups` are ignored unless `proxy_enabled: true` |
-| UA override | **off** | Fixed `QueryzaBot/0.1.5 (+repo URL)`. Disguising requires `ua_override: true` plus an explicit UA pool |
+| UA override | **off** | Fixed `QueryzaBot/0.1.7 (+repo URL)`. Disguising requires `ua_override: true` plus an explicit UA pool |
 | Stored body | **site summary** | `store_mode: auto`: store the summary the site declares in meta when present, otherwise fall back to a body prefix (480 chars). Full text requires an explicit `full_text_ack: true` |
 | In-flight requests | **64** | `max_inflight` is a hard ceiling: the effective limit is `min(concurrency, max_inflight)`, so raising concurrency to 500 in the console never exceeds it |
 
@@ -72,7 +72,7 @@ Storing summaries (`auto` / `snippet`) is the cheapest way to both save disk and
              └───┬────┘    └───┬────┘    └───┬────┘
                  └─────────────┼─────────────┘
                         MySQL / PostgreSQL (documents / inverted / metadata / shard ownership)
-                        cache: in-process memory (default) / Redis (optional)
+                        cache: QZCACHE (default) / memory / Redis (optional)
 
 domain → node is many-to-many: a domain can live on N nodes (replica_factor),
 but search only asks the primary replica. Replicas stay idle and take over on failure.
@@ -85,7 +85,8 @@ roles: master (scheduling + DDL) · node (crawl / index / rank) · db (hosts a d
 - **Domain replicas**: every domain is assigned `replica_factor` nodes (default 1). One of them is the **primary replica** and owns crawling and indexing; search only queries the primary so the same document is never returned twice.
 - **Failover**: when the primary is offline the master transparently queries a replica holding the same domain; after a heartbeat timeout the replica is promoted.
 - **Rebalancing**: when a node joins, part of the primary load moves from the busiest node to the idlest one, and the replica count is topped up.
-- **Hot / cold split**: cold data lives in the database; the cache holds only temporary data — trending terms, short-lived query results and a **hot-query cache** (results of queries searched ≥3 times in a day are passively promoted into a keep-alive cache, LRU-evicted past `limits.max_hot_cache`, configurable per node). The cache is never a database substitute; the full corpus lives in the database only. The default implementation is in-process memory, so a single node needs no Redis at all; switch to `cache.engine: redis` only when several nodes should share a hot cache.
+- **Hot / cold split**: cold data lives in the database; the cache holds only temporary data — trending terms, short-lived query results and a **hot-query cache** (results of queries searched ≥3 times in a day are passively promoted into a keep-alive cache, LRU-evicted past `limits.max_hot_cache`, configurable per node). The cache is never a database substitute; the full corpus lives in the database only. The default backend is QZCACHE (our embedded cgo cache: sharded locks, per-entry TTL, prefix LRU), so a single node needs no Redis at all; `memory` is a simple map option, and `cache.engine: redis` is only for several nodes sharing a hot cache.
+- **Built-in data layer (default: QZPACK & QZCACHE)**: QZPACK is the self-developed read-only huge-KV format (prefix-compressed blocks, block index, Bloom filter, CRC32C verified, mmap reads, atomic temp-file + rename writes); QZCACHE is the default embedded cache engine (cgo, sharded hash + per-shard LRU + per-entry TTL + prefix eviction + zset for hot terms). Both are C++17 linked statically into the binary.
 - **Resident crawler**: crawling starts on boot and never stops (`crawler.auto_start`, on by default). When the frontier runs dry the crawler re-seeds, re-scans sitemaps (every 10 min) and starts a new round; `max_pages_per_run` is a per-round cap with a 30 s cooldown between rounds.
 - **Node authentication**: all `/internal/*` calls between nodes use HMAC-SHA256 with one key per node; unregistered or disabled nodes get 403.
 - **Single scheduler**: the master handles registration, heartbeats, shard assignment and search fan-out. Without it the cluster cannot schedule (by design; active/standby is future work).
@@ -208,7 +209,7 @@ The scan runs when a crawl starts (`crawler.sitemap: true`) and is re-run automa
 ```
 cmd/queryza/          entry point (role, flags, dependency wiring)
 internal/config/      config loading + node overrides + runtime hot reload
-internal/store/       logical schema (single source) + per-engine DDL, SQL dialect rewrite, connections, cache (memory/Redis)
+internal/store/       logical schema (single source) + per-engine DDL, SQL dialect rewrite, connections, cache (QZCACHE/memory/Redis)
 internal/backup/      inter-node data backup: export/import, policy and scheduling
 internal/algo/        cgo bindings for the C++ algorithms
 internal/embedding/   model catalog, hub download, tokenizer, weights, inference, provider manager
@@ -230,7 +231,7 @@ configs/config.pgsql.yaml  PostgreSQL example
 - Go 1.21+
 - **g++ (C++17)** — the transformer forward kernels are C++ (`algo/qztfm.cpp`), statically linked into `algo/libqzalgo.a` through **cgo** and then into the binary. A build machine needs g++; the resulting binary has no C++ shared-library dependency.
 - Storage: **MySQL 8 / MariaDB 10.5+** or **PostgreSQL 13+** (`database.engine: mysql | pgsql`)
-- Redis (**optional** — only needed with `cache.engine: redis`)
+- Redis (**optional** — only needed with `cache.engine: redis`; the default QZCACHE is built in and needs no extra service)
 - For `provider: local`: no extra runtime — the inference kernel is linked into the binary. Roughly 200 MB of disk per model.
 
 ## Install (prebuilt package)
@@ -238,8 +239,8 @@ configs/config.pgsql.yaml  PostgreSQL example
 Download `queryza-<version>-linux-amd64.tar.gz` from [Releases](https://github.com/imgjx/Queryza/releases):
 
 ```bash
-tar -xzf queryza-0.1.5-linux-amd64.tar.gz
-cd queryza-0.1.5-linux-amd64
+tar -xzf queryza-0.1.7-linux-amd64.tar.gz
+cd queryza-0.1.7-linux-amd64
 
 # prepare dependencies: MySQL/MariaDB (or PostgreSQL); Redis only when cache.engine=redis
 mysql -uroot -e "CREATE DATABASE queryza CHARACTER SET utf8mb4;
@@ -551,13 +552,13 @@ A replica never crawls; it only receives from the primary. That keeps "more repl
 |---|---|
 | `server.admin_path_random` | generate a random admin path on startup |
 | `database.engine` | `mysql` or `pgsql` — selects the dialect and DDL; a db node declares what it hosts with it |
-| `cache.engine` | `memory` (default, in-process) or `redis`; if Redis is unreachable the service falls back to memory instead of exiting |
+| `cache.engine` | `qzcache` (default, embedded QZCACHE), `memory` (simple map) or `redis`; unreachable Redis / init failure falls back to QZCACHE then memory instead of exiting |
 | `cluster.peer_addr` | address/domain this node can be reached at; used as the push target for inter-node backup. Falls back to `advertise_addr` |
 | `backup.auto` | **default false**. When on, replicates on `interval_sec`; manual runs always work |
 | `backup.target_node` / `domains` / `max_docs` | fixed target node / domain subset / per-run document cap (default 50000) |
 | `crawler.mode` | `targeted` crawls seed sites only, no domain discovery; `full` spreads across the web |
 | `crawler.default_headers` | global default request headers; `nodes.<id>.headers` overrides per node. The UA is not set here |
-| `crawler.ua_override` | **default false**. Only when enabled is the `user_agents` pool rotated; otherwise `QueryzaBot/0.1.5` is always used |
+| `crawler.ua_override` | **default false**. Only when enabled is the `user_agents` pool rotated; otherwise `QueryzaBot/0.1.7` is always used |
 | `crawler.proxy_enabled` | **default false**. Master switch for the proxy pool — proxies are ignored while it is off |
 | `crawler.proxy_group` | proxy group name; the list lives in `system_config.proxy_groups` (JSON), effective only with `proxy_enabled: true` |
 | `crawler.store_mode` | what gets stored: `auto` (default, site meta summary first) / `snippet` (prefix only) / `full` |

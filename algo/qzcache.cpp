@@ -27,10 +27,14 @@ inline long long nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
 }
 
+inline long long nowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
 struct Entry {
   std::string val;
-  long long expireAt = 0; // 0 = 永不过期（epoch ms）
-  long long lastUse = 0;  // 最近访问时间（epoch ms），前缀裁剪用
+  long long expireAt = 0; // 0 = 永不过期（单调时钟 ms）
+  long long lastUse = 0;  // 最近访问时间（单调时钟 ns），LRU 与前缀裁剪用
 };
 
 struct Shard {
@@ -102,7 +106,7 @@ void zsetPut(Shard& s, const std::string& zk, const std::string& m, double v) {
 }
 
 void touch(Shard& s, const std::string& k, Entry& e) {
-  long long now = nowMs();
+  long long now = nowNs();
   e.lastUse = now;
   auto it = s.pos.find(k);
   if (it != s.pos.end()) {
@@ -219,13 +223,13 @@ int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen
   try {
     std::string k((const char*)key, (size_t)klen);
     Shard& s = c->shardFor(key, klen);
-    long long now = nowMs();
     std::lock_guard<std::mutex> lk(s.mu);
+    long long now = nowMs();
     Entry e;
     e.val.assign(val ? (const char*)val : "", (size_t)vlen);
     long long ttl = clampTTL(ttl_ms);
     e.expireAt = ttl > 0 ? now + ttl : 0;
-    e.lastUse = now;
+    e.lastUse = nowNs();
     storeEntry(s, k, std::move(e));
     evictOverflow(s, c->capPerShard);
     return 0;
@@ -241,9 +245,9 @@ int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen) 
   if (!c || !key || klen <= 0 || !out || !outlen) return -1;
   try {
     Shard& s = c->shardFor(key, klen);
-    long long now = nowMs();
     std::string k((const char*)key, (size_t)klen);
     std::lock_guard<std::mutex> lk(s.mu);
+    long long now = nowMs();
     auto it = s.kv.find(k);
     if (it == s.kv.end() || expired(it->second, now)) {
       if (it != s.kv.end()) removeKey(s, k);
@@ -278,13 +282,35 @@ int qzcache_del(qzcache* c, const void* key, int klen) {
   }
 }
 
+int qzcache_touch(qzcache* c, const void* key, int klen, long long ttl_ms) {
+  if (!c || !key || klen <= 0) return -1;
+  try {
+    Shard& s = c->shardFor(key, klen);
+    std::string k((const char*)key, (size_t)klen);
+    std::lock_guard<std::mutex> lk(s.mu);
+    long long now = nowMs();
+    auto it = s.kv.find(k);
+    if (it == s.kv.end()) return 0;
+    if (expired(it->second, now)) {
+      removeKey(s, k);
+      return 0;
+    }
+    touch(s, k, it->second);
+    long long ttl = clampTTL(ttl_ms);
+    it->second.expireAt = ttl > 0 ? now + ttl : 0;
+    return 1;
+  } catch (...) {
+    return -1;
+  }
+}
+
 long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) {
   if (!c || !key || klen <= 0) return 0;
   try {
     Shard& s = c->shardFor(key, klen);
-    long long now = nowMs();
     std::string k((const char*)key, (size_t)klen);
     std::lock_guard<std::mutex> lk(s.mu);
+    long long now = nowMs();
     uint64_t u = 0;
     auto it = s.kv.find(k);
     bool fresh = (it == s.kv.end() || expired(it->second, now));
@@ -306,7 +332,7 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) 
     for (size_t i = 0; i < 8; i++) e.val[i] = (char)((outU >> (8 * i)) & 0xFF);
     long long ttl = clampTTL(ttl_ms);
     e.expireAt = fresh ? (ttl > 0 ? now + ttl : 0) : keepExp;
-    e.lastUse = now;
+    e.lastUse = nowNs();
     storeEntry(s, k, std::move(e));
     evictOverflow(s, c->capPerShard);
     return n;
@@ -491,12 +517,32 @@ long long qzcache_evict_prefix(qzcache* c, const void* prefix, int plen, long lo
   if ((long long)cands.size() <= max) return (long long)cands.size();
   std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.lastUse < b.lastUse; });
   long long over = (long long)cands.size() - max;
-  for (size_t i = 0; i < (size_t)over; i++) {
+  long long removed = 0;
+  for (size_t i = 0; i < cands.size() && removed < over; i++) {
     Shard& s = c->sh[cands[i].shard];
     std::lock_guard<std::mutex> lk(s.mu);
-    removeKey(s, cands[i].k);
+    auto it = s.kv.find(cands[i].k);
+    if (it == s.kv.end()) continue;
+    // 快照后被其他线程访问/续保过的键不再淘汰，避免误删刚写入的热点条目
+    if (expired(it->second, now) || it->second.lastUse == cands[i].lastUse) {
+      removeKey(s, cands[i].k);
+      removed++;
+    }
   }
-  return max;
+  if (removed >= over) return max;
+  // 有被并发刷新的键被跳过：重新统计剩余有效条目，返回值保持真实
+  long long remain = 0;
+  long long now2 = nowMs();
+  for (int i = 0; i < c->shards; i++) {
+    Shard& s = c->sh[i];
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (auto it = s.kv.begin(); it != s.kv.end(); ++it) {
+      if (it->first.size() >= p.size() && it->first.compare(0, p.size(), p) == 0 &&
+          !expired(it->second, now2))
+        remain++;
+    }
+  }
+  return remain;
   } catch (...) {
     return 0;
   }

@@ -46,7 +46,9 @@ type Cache struct {
 
 // New 创建缓存。shards <=0 取 64；capPerShard <=0 不限制每分片条数。
 func New(shards, capPerShard int) *Cache {
-	if shards > 1024 { // C 侧上限 1024，提前钳制避免 int -> C.int 截断
+	if shards <= 0 {
+		shards = 0 // 交给 C 侧取默认 64；避免负值经 C.int 截断成意外正分片数
+	} else if shards > 1024 { // C 侧上限 1024，提前钳制避免 int -> C.int 截断
 		shards = 1024
 	}
 	if capPerShard < 0 {
@@ -157,6 +159,20 @@ func (c *Cache) Get(key []byte) ([]byte, bool, error) {
 		return []byte{}, true, nil
 	}
 	return C.GoBytes(out, outlen), true, nil
+}
+
+// Touch 刷新已存在键的过期时间与最近访问时间，不覆盖值；ttl<=0 表示改为永不过期。
+// 命中返回 true；不存在/已过期/已关闭返回 false。
+func (c *Cache) Touch(key []byte, ttl time.Duration) bool {
+	if c == nil || len(key) == 0 || len(key) > math.MaxInt32 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.c == nil {
+		return false
+	}
+	return C.qzcache_touch(c.c, cptr(key), C.int(len(key)), C.longlong(ttlToMs(ttl))) == 1
 }
 
 // Del 删除键。

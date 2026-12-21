@@ -146,6 +146,46 @@ func TestOpenWriterBlockSizeClampNoTruncation(t *testing.T) {
 	}
 }
 
+// 超大负 blockSize 不能被 C.int 截断成很小的正块大小。
+func TestOpenWriterNegativeBlockSizeNoTruncation(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("仅在 64 位 int 下可构造超出 int32 的负值")
+	}
+	p := filepath.Join(t.TempDir(), "negblock.qzp")
+	w, err := OpenWriter(p, -int(uint32(0xFFFFFFFF))+16) // 旧实现 C.int 截断成 16
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if err := w.Add([]byte(fmt.Sprintf("k%02d", i)), []byte("0123456789")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 68 {
+		t.Fatal("文件过短")
+	}
+	blocks := binary.LittleEndian.Uint64(data[len(data)-68+24:])
+	if blocks != 1 {
+		t.Fatalf("负 blockSize 应按默认 4096 单块，实际块数=%d", blocks)
+	}
+	r, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Count() != 20 {
+		t.Fatalf("count=%d", r.Count())
+	}
+}
+
 // 伪造超过 int 上限的 vlen：读端应在分配前拒绝。
 func TestDecodeRejectsFieldLenBeyondInt(t *testing.T) {
 	var pld []byte

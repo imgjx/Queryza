@@ -140,12 +140,13 @@ func (c *RedisCache) ZTrim(ctx context.Context, key string, max int64) {
 	c.ZRemRangeByRank(ctx, key, 0, -max-1)
 }
 
-// ZRevAll 取分数最高的 n 个成员。
+// ZRevAll 取分数最高的 n 个成员；n<=0 返回全部（与 MemCache / QZCACHE 一致）。
 func (c *RedisCache) ZRevAll(ctx context.Context, key string, n int) ([]Scored, error) {
-	if n <= 0 {
-		n = 1
+	end := int64(-1)
+	if n > 0 {
+		end = int64(n - 1)
 	}
-	items, err := c.ZRevRangeWithScores(ctx, key, 0, int64(n-1)).Result()
+	items, err := c.ZRevRangeWithScores(ctx, key, 0, end).Result()
 	if err != nil {
 		return nil, err
 	}

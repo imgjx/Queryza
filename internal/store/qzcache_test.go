@@ -97,7 +97,8 @@ func TestCacheEngineSelection(t *testing.T) {
 			t.Fatalf("NormalizeCacheEngine(%q)=%q", in, got)
 		}
 	}
-	if NormalizeCacheEngine("") != "memory" || NormalizeCacheEngine("redis") != "redis" || NormalizeCacheEngine("xx") != "memory" {
+	if NormalizeCacheEngine("") != "qzcache" || NormalizeCacheEngine("redis") != "redis" ||
+		NormalizeCacheEngine("memory") != "memory" || NormalizeCacheEngine("xx") != "qzcache" {
 		t.Fatal("引擎归一化不符合预期")
 	}
 	c, err := OpenCache(CacheConfig{Engine: "qzcache"})
@@ -116,7 +117,15 @@ func TestCacheEngineSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if m.Kind() != "memory" {
+	if m.Kind() != "qzcache" {
 		t.Fatalf("default kind=%s", m.Kind())
+	}
+	mem, err := OpenCache(CacheConfig{Engine: "memory"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	if mem.Kind() != "memory" {
+		t.Fatalf("explicit memory kind=%s", mem.Kind())
 	}
 }

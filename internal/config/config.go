@@ -17,8 +17,8 @@ type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	Database DatabaseConfig `yaml:"database"`
 	Redis    RedisConfig    `yaml:"redis"`
-	// Cache 缓存后端。默认 memory：单机不需要额外运维 Redis。
-	// 配 engine: redis 时才走 Redis，地址优先取 cache.addr，为空回退 redis 段。
+	// Cache 缓存后端。默认 qzcache（自研嵌入式分片缓存），单机不需要额外运维 Redis。
+	// 可显式配 memory（简单 map）或 redis；地址优先取 cache.addr，为空回退 redis 段。
 	Cache     CacheConfig             `yaml:"cache"`
 	Cluster   ClusterConfig           `yaml:"cluster"`
 	Crawler   CrawlerConfig           `yaml:"crawler"`
@@ -72,7 +72,7 @@ type BackupConfig struct {
 
 // CacheConfig 缓存后端选择。
 type CacheConfig struct {
-	// Engine memory（默认）| qzcache（自研 cgo 分片缓存）| redis
+	// Engine qzcache（默认，自研 cgo 分片缓存）| memory | redis
 	Engine   string `yaml:"engine"`
 	Addr     string `yaml:"addr"`
 	Password string `yaml:"password"`
@@ -326,8 +326,8 @@ func defaults() *Config {
 			MaxOpenConns: 64, MaxIdleConns: 16, ConnMaxLifetime: 300,
 		},
 		Redis: RedisConfig{Addr: "127.0.0.1:6379", DB: 0, PoolSize: 64},
-		// 默认内存缓存：少一个必须运维的组件，单机开箱即用
-		Cache: CacheConfig{Engine: "memory"},
+		// 默认 QZCACHE：自研嵌入式分片缓存，单机开箱即用且无需额外运维 Redis
+		Cache: CacheConfig{Engine: "qzcache"},
 		// 备份默认关闭，需要时在后台或配置里打开
 		Backup: BackupConfig{Auto: false, IntervalSec: 3600, MaxDocs: 50000},
 		Cluster: ClusterConfig{
@@ -396,7 +396,7 @@ func (cc ClusterConfig) PeerEndpoint() string {
 func (c *Config) CacheEndpoint() (engine, addr, pass string, db, pool int) {
 	engine = strings.ToLower(strings.TrimSpace(c.Cache.Engine))
 	if engine == "" {
-		engine = "memory"
+		engine = "qzcache"
 	}
 	addr, pass, db, pool = c.Cache.Addr, c.Cache.Password, c.Cache.DB, c.Cache.PoolSize
 	if addr == "" {

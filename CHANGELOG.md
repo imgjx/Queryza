@@ -2,6 +2,32 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.7] - 2026-12-21
+
+本轮将自研数据层作为默认：**数据格式 QZPACK、缓存引擎 QZCACHE 开箱即用**，同时补齐抓取 HTTP/HTTPS 策略与安全加固。
+
+### 默认数据层：QZPACK & QZCACHE
+
+- **默认缓存引擎改为 `qzcache`**：`configs/config.yaml`、`configs/config.pgsql.yaml` 与代码默认值统一为 `cache.engine: qzcache`；`memory`（简单进程内 map）与 `redis`（多节点共享热缓存）仍可通过 `cache.engine` 显式选择。配置的后端不可用时按 `qzcache -> memory` 逐级降级并告警，不会因缓存初始化失败退出。
+- **QZPACK 超大文件只读 KV 数据格式**（C++17，cgo 静态链接）：前缀压缩数据块、块索引、Bloom 过滤器、CRC32C 校验（支持 SSE4.2 硬件加速并保留软件回退）、mmap 读取与惰性块校验；写入采用临时文件独占创建 + 落盘 + 原子 rename，失败自动清理临时文件。
+- **QZCACHE 嵌入式缓存引擎**（C++17，cgo 静态链接）：分片哈希 + 每分片锁 + 每分片 LRU、条目级 TTL 惰性过期、按前缀淘汰、原子计数与 zset（热词榜/热门文档榜）；新增 `Touch` 仅刷新 TTL 与最近访问时间而不覆盖值，避免热门查询续保时回写旧值。
+- **健壮性加固**：QZPACK 对负 `blockSize` / 超大参数做 `int -> C.int` 截断保护，输出指针在全部失败路径清零，结构与计数做上限校验；QZCACHE 对计数溢出饱和、拒绝 NaN/Inf 分数、并发 `Close` 等待在途操作、前缀淘汰复核最近访问时间避免误删刚续保的热点条目、热词按天清理旧桶；内存后端修复过期索引清理、计数饱和与并发读取拷贝；Redis 后端 `ZRevAll(n<=0)` 统一返回全部。
+
+### 抓取 HTTP / HTTPS 策略
+
+- 新增 `crawler.allow_http`（默认 `true`）：关闭后只抓 HTTPS，纯 HTTP 地址先确认是否会 301/302 跳转到 HTTPS，会跳转的按 HTTPS 抓取。
+- 新增 `crawler.allow_expired_cert`（默认 `false`）：仅放行「证书已过期」这一种情况；证书链、签名、域名匹配、尚未生效及不受信任 CA 仍然严格拒绝。
+- 两个开关均支持**节点独立配置覆盖**与后台热更新；节点管理卡片展示当前生效策略。
+
+### 安全与可靠性
+
+- 认证、SSRF 防护、备份导入与权重解析边界加固；抓取遵循 robots.txt 与可识别 UA，默认 UA 标识更新为 `QueryzaBot/0.1.7`。
+- 版本号统一更新至 `0.1.7`（Makefile、发布脚本、README 与二进制注入）。
+
+## [0.1.6] - 2026-12-18
+
+- 新增 `awaembedding-v1-flash-1217` 向量模型并设为首选，旧版 `awaembedding-v1-flash` 排在最后。
+
 ## [0.1.5] - 2026-12-03
 
 > **版本号说明**：这批改动原先发布为 `0.2.0` 与 `0.2.1`，现合并回 `0.1.5`——功能全在，版本号回调。

@@ -67,6 +67,51 @@ func TestSetGetDelTTL(t *testing.T) {
 	}
 }
 
+func TestTouchRefresh(t *testing.T) {
+	c := New(0, 0)
+	if c == nil {
+		t.Fatal("New 返回 nil")
+	}
+	defer c.Close()
+	if c.Touch([]byte("missing"), time.Second) {
+		t.Fatal("不存在的键 Touch 应返回 false")
+	}
+	if err := c.Set([]byte("k"), []byte("v"), 70*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if !c.Touch([]byte("k"), 500*time.Millisecond) {
+		t.Fatal("未过期键 Touch 应命中")
+	}
+	v, ok, err := c.Get([]byte("k"))
+	if err != nil || !ok || string(v) != "v" {
+		t.Fatalf("Touch 不应覆盖值: %q %v %v", v, ok, err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, ok, _ := c.Get([]byte("k")); !ok {
+		t.Fatal("Touch 后应已延长 TTL")
+	}
+	// Touch(ttl<=0) 改为永不过期
+	if !c.Touch([]byte("k"), 0) {
+		t.Fatal("Touch(0) 应命中")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, ok, _ := c.Get([]byte("k")); !ok {
+		t.Fatal("TTL 应已清除")
+	}
+	// 已过期键 Touch 返回 false 并被清理
+	if err := c.Set([]byte("e"), []byte("x"), 2*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if c.Touch([]byte("e"), time.Minute) {
+		t.Fatal("过期键 Touch 应返回 false")
+	}
+	if _, ok, _ := c.Get([]byte("e")); ok {
+		t.Fatal("过期键应已被清理")
+	}
+}
+
 func TestIncrSemantics(t *testing.T) {
 	c := New(0, 0)
 	defer c.Close()
@@ -236,6 +281,23 @@ func TestStatsEntriesClear(t *testing.T) {
 	}
 	if n := c.Incr([]byte("c"), 0); n != 1 {
 		t.Fatalf("clear 后计数应从 1 开始: %d", n)
+	}
+}
+
+func TestNewClampsExtremeArgs(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("仅在 64 位 int 下可构造超出 int32 的参数")
+	}
+	c := New(-int(uint32(0xFFFFFFFF))+16, -1)
+	if c == nil {
+		t.Fatal("New 应回落到默认分片数而不是失败")
+	}
+	defer c.Close()
+	if err := c.Set([]byte("k"), []byte("v"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, err := c.Get([]byte("k")); err != nil || !ok || string(v) != "v" {
+		t.Fatalf("读写失败: %q %v %v", v, ok, err)
 	}
 }
 

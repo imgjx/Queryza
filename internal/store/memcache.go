@@ -2,12 +2,13 @@ package store
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync"
 	"time"
 )
 
-// MemCache 进程内缓存：单机部署的默认实现。
+// MemCache 进程内缓存：简单 map 实现（默认后端是 QZCACHE，memory 为轻量可选项）。
 //
 // 设计上刻意简单——map + 过期时间 + 一个每 30 秒扫一遍的回收协程。
 // 不作为数据库使用：进程重启即清空，所有数据都能从存储层重算。
@@ -53,6 +54,7 @@ func (m *MemCache) janitor() {
 			for k, e := range m.kv {
 				if !e.exp.IsZero() && now.After(e.exp) {
 					delete(m.kv, k)
+					delete(m.hotAt, k)
 				}
 			}
 			// 热词桶只保留两天，跨天自然淘汰
@@ -92,19 +94,27 @@ func (m *MemCache) SetJSON(ctx context.Context, key string, val []byte, ttl time
 }
 
 func (m *MemCache) GetJSON(ctx context.Context, key string) ([]byte, bool) {
+	now := time.Now()
 	m.mu.RLock()
 	e, ok := m.kv[key]
-	m.mu.RUnlock()
 	if !ok {
+		m.mu.RUnlock()
 		return nil, false
 	}
-	if !e.exp.IsZero() && time.Now().After(e.exp) {
+	if !e.exp.IsZero() && now.After(e.exp) {
+		m.mu.RUnlock()
 		m.mu.Lock()
-		delete(m.kv, key)
+		if cur, still := m.kv[key]; still && cur == e {
+			delete(m.kv, key)
+			delete(m.hotAt, key)
+		}
 		m.mu.Unlock()
 		return nil, false
 	}
-	return append([]byte(nil), e.val...), true
+	// 在锁内完成拷贝，避免与并发 HotQueryGet 续保/替换竞争
+	val := append([]byte(nil), e.val...)
+	m.mu.RUnlock()
+	return val, true
 }
 
 // IncrHot 用与 Redis 版一致的 zset 结构（qz:hot:<day> → query 的累计次数），
@@ -125,22 +135,22 @@ func (m *MemCache) IncrHot(ctx context.Context, query string) int64 {
 
 func (m *MemCache) HotQueryGet(ctx context.Context, node, key string) ([]byte, bool) {
 	ck := "qz:hotq:" + node + "|" + key
-	m.mu.RLock()
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	e, ok := m.kv[ck]
-	m.mu.RUnlock()
 	if !ok {
 		return nil, false
 	}
-	if !e.exp.IsZero() && time.Now().After(e.exp) {
+	if !e.exp.IsZero() && now.After(e.exp) {
+		delete(m.kv, ck)
+		delete(m.hotAt, ck)
 		return nil, false
 	}
-	// 命中即续保活
-	m.mu.Lock()
-	e.at = time.Now()
-	e.exp = time.Now().Add(hotQTTL)
-	deleteKey := ck
-	_ = deleteKey
-	m.mu.Unlock()
+	// 命中即续保活；在同一把锁内完成拷贝，避免与并发写入/过期删除竞争
+	e.at = now
+	e.exp = now.Add(hotQTTL)
+	m.hotAt[ck] = now
 	return append([]byte(nil), e.val...), true
 }
 
@@ -154,7 +164,7 @@ func (m *MemCache) HotQueryPut(ctx context.Context, node, key string, val []byte
 	m.kv[ck] = &memEntry{val: append([]byte(nil), val...), exp: now.Add(hotQTTL), at: now}
 	m.hotAt[ck] = now
 	// 超出容量：按最近访问时间淘汰最旧的（只看本节点前缀）
-	if int64(m.countPrefixLocked("qz:hotq:"+node+"|")) > max {
+	if int64(m.countPrefixLocked("qz:hotq:"+node+"|", now)) > max {
 		type kv struct {
 			k  string
 			at time.Time
@@ -163,6 +173,12 @@ func (m *MemCache) HotQueryPut(ctx context.Context, node, key string, val []byte
 		p := "qz:hotq:" + node + "|"
 		for k, at := range m.hotAt {
 			if len(k) >= len(p) && k[:len(p)] == p {
+				e, ok := m.kv[k]
+				if !ok || (!e.exp.IsZero() && now.After(e.exp)) {
+					delete(m.hotAt, k)
+					delete(m.kv, k)
+					continue
+				}
 				list = append(list, kv{k, at})
 			}
 		}
@@ -176,11 +192,14 @@ func (m *MemCache) HotQueryPut(ctx context.Context, node, key string, val []byte
 	m.mu.Unlock()
 }
 
-// countPrefixLocked 统计以 p 开头的缓存条数（调用方持写锁）。
-func (m *MemCache) countPrefixLocked(p string) int {
+// countPrefixLocked 统计以 p 开头的有效（未过期）缓存条数（调用方持锁）。
+func (m *MemCache) countPrefixLocked(p string, now time.Time) int {
 	n := 0
-	for k := range m.kv {
+	for k, e := range m.kv {
 		if len(k) >= len(p) && k[:len(p)] == p {
+			if !e.exp.IsZero() && now.After(e.exp) {
+				continue
+			}
 			n++
 		}
 	}
@@ -188,9 +207,10 @@ func (m *MemCache) countPrefixLocked(p string) int {
 }
 
 func (m *MemCache) HotQueryCount(ctx context.Context, node string) int64 {
+	now := time.Now()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return int64(m.countPrefixLocked("qz:hotq:" + node + "|"))
+	return int64(m.countPrefixLocked("qz:hotq:"+node+"|", now))
 }
 
 func (m *MemCache) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
@@ -209,13 +229,19 @@ func (m *MemCache) IncrWithTTL(ctx context.Context, key string, ttl time.Duratio
 		m.kv[key] = &memEntry{val: encodeCount(1), exp: exp, at: now}
 		return 1, nil
 	}
-	n := decodeCount(e.val) + 1
+	n := decodeCount(e.val)
+	if n < int64(^uint64(0)>>1) {
+		n++
+	}
 	e.val = encodeCount(n)
 	e.at = now
 	return n, nil
 }
 
 func (m *MemCache) ZAddScored(ctx context.Context, key string, score float64, member string) {
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return // 与 QZCACHE 一致：拒绝非有限分数，避免破坏排序
+	}
 	m.mu.Lock()
 	z, ok := m.z[key]
 	if !ok {

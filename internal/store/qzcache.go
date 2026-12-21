@@ -95,8 +95,8 @@ func (q *QZCache) HotQueryGet(ctx context.Context, node, key string) ([]byte, bo
 	if err != nil || !ok {
 		return nil, false
 	}
-	// 命中续保：刷新 TTL（Get 内部已刷新 lastUse）
-	_ = q.c.Set([]byte(ck), val, hotQTTL)
+	// 命中续保：只刷新 TTL 与最近访问时间，不能用 Set 回写旧值（会覆盖并发写入的新值）
+	_ = q.c.Touch([]byte(ck), hotQTTL)
 	return val, true
 }
 
@@ -108,10 +108,8 @@ func (q *QZCache) HotQueryPut(ctx context.Context, node, key string, val []byte,
 	if err := q.c.Set([]byte(ck), val, hotQTTL); err != nil {
 		return
 	}
-	p := "qz:hotq:" + node + "|"
-	if q.c.CountPrefix([]byte(p)) > max {
-		q.c.EvictPrefix([]byte(p), max)
-	}
+	// 一次扫描完成统计与淘汰，避免 CountPrefix + EvictPrefix 双重全表扫描
+	_ = q.c.EvictPrefix([]byte("qz:hotq:"+node+"|"), max)
 }
 
 func (q *QZCache) HotQueryCount(ctx context.Context, node string) int64 {
