@@ -335,11 +335,16 @@ func (r *Reader) Scan(start, end []byte, limit int) ([]Entry, error) {
 	}
 	defer C.qzpack_free(out)
 	buf := C.GoBytes(out, outlen)
-	// 每条结果最少 8 字节帧（klen/vlen 两个 uint32），先校验再分配，防伪造 n 造成巨量切片分配
+	// 每条结果最少 8 字节帧（klen/vlen 两个 uint32），先校验再分配，防伪造 n 造成巨量切片分配；
+	// 预分配容量设上限，避免合法但巨大的扫描结果一次性预留数 GB 的 Entry 切片。
 	if int64(n) > int64(len(buf))/8 {
 		return nil, errors.New("qzpack: 扫描结果编码损坏")
 	}
-	entries := make([]Entry, 0, int(n))
+	capHint := int(n)
+	if capHint > 1<<16 {
+		capHint = 1 << 16
+	}
+	entries := make([]Entry, 0, capHint)
 	pos := 0
 	for len(entries) < int(n) {
 		if len(buf)-pos < 4 {

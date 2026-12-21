@@ -231,7 +231,29 @@ func (c *Cache) ZIncr(zkey, member []byte, delta float64) float64 {
 	return float64(C.qzcache_zincr(c.c, cptr(zkey), C.int(len(zkey)), cptr(member), C.int(len(member)), C.double(delta)))
 }
 
-// ZTrim 只保留分数最高的 max 个成员。
+// DelZSet 删除整个 zset；不存在也返回 nil。
+func (c *Cache) DelZSet(zkey []byte) error {
+	if c == nil {
+		return errors.New("qzcache: 缓存已关闭")
+	}
+	if len(zkey) == 0 {
+		return nil
+	}
+	if len(zkey) > math.MaxInt32 {
+		return errors.New("qzcache: zset key 超过 2GiB 上限")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.c == nil {
+		return errors.New("qzcache: 缓存已关闭")
+	}
+	if rc := C.qzcache_del_zset(c.c, cptr(zkey), C.int(len(zkey))); rc != 0 {
+		return errors.New("qzcache: 删除 zset 失败")
+	}
+	return nil
+}
+
+// ZTrim 只保留分数最高的 max 个成员；max<=0 不裁剪（与其他缓存后端一致）。
 func (c *Cache) ZTrim(zkey []byte, max int64) error {
 	if c == nil {
 		return errors.New("qzcache: 缓存已关闭")
@@ -291,11 +313,16 @@ func (c *Cache) ZRevAll(zkey []byte, n int) ([]Scored, error) {
 	}
 	defer C.qzcache_freebuf(out)
 	buf := C.GoBytes(out, outlen)
-	// 每条结果最少 12 字节（score + mlen），先校验再分配，防伪造 rc 造成巨量切片分配
+	// 每条结果最少 12 字节（score + mlen），先校验再分配，防伪造 rc 造成巨量切片分配；
+	// 预分配容量设上限，避免大结果一次性预留过大切片。
 	if int(rc) > len(buf)/12 {
 		return nil, errors.New("qzcache: zset 结果编码损坏")
 	}
-	items := make([]Scored, 0, int(rc))
+	capHint := int(rc)
+	if capHint > 1<<16 {
+		capHint = 1 << 16
+	}
+	items := make([]Scored, 0, capHint)
 	pos := 0
 	for len(items) < int(rc) {
 		if len(buf)-pos < 12 {

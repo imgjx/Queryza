@@ -33,6 +33,10 @@ extern "C" {
  * 块内容惰性校验（首次读取该块时）：帧长/CRC、前缀压缩解码边界、块内 key
  * 严格递增、首 key 与索引一致、尾 key 严格小于下一块首 key（全文件有序）。
  *   任何校验失败返回错误（fail-closed），不返回截断或乱序的结果。
+ *   注意：跨块顺序是「读相邻块时」校验的——点查只加载目标块，若文件被完整
+ *   伪造（CRC 全部重算）且跨块 key 重叠，未加载的前一块不会被提前发现；
+ *   顺序扫描会逐块加载并校验。这属于不可信文件上的惰性校验边界，不涉及
+ *   越界访问或内存安全问题。
  *
  * 契约与限制：
  *   - 文件不可变。读端 mmap 期间不要原地改写/截断文件（否则可能 SIGBUS）；
@@ -47,10 +51,12 @@ extern "C" {
 typedef struct qzpack_writer qzpack_writer;
 typedef struct qzpack_reader qzpack_reader;
 
-/* 写端：key 必须按字典序严格递增（调用方排序）。block_target 目标块字节数，<=0 取 4096。 */
+/* 写端：key 必须按字典序严格递增（调用方排序）。block_target 目标块字节数，<=0 取 4096。
+ * path 必须以独占方式新建（O_CREAT|O_EXCL，不跟随符号链接）：已存在则打开失败，
+ * 调用方应先写临时文件再 rename 原子替换目标文件（Go 封装 WriteFile 已如此实现）。 */
 qzpack_writer* qzpack_writer_open(const char* path, int block_target);
 int qzpack_writer_add(qzpack_writer* w, const void* key, int klen, const void* val, int vlen);
-/* 写完数据块、索引、Bloom 与 footer 并落盘。成功返回 0，失败非 0。 */
+/* 写完数据块、索引、Bloom 与 footer 并落盘。成功返回 0，失败非 0（失败后文件不可用，需删除）。 */
 int qzpack_writer_finish(qzpack_writer* w);
 void qzpack_writer_close(qzpack_writer* w);
 
@@ -63,6 +69,7 @@ long long qzpack_file_size(qzpack_reader* r);
 /*
  * 点查：命中返回 1，未命中 0，错误 -1。
  * 命中时 *val 为 malloc 分配的拷贝，调用方用 qzpack_free 释放；*vlen 为字节数。
+ * 任何失败路径都会把有效的 *val 与 *vlen 清零，调用方可安全 qzpack_free(*val)。
  */
 int qzpack_get(qzpack_reader* r, const void* key, int klen, void** val, int* vlen);
 
@@ -70,7 +77,7 @@ int qzpack_get(qzpack_reader* r, const void* key, int klen, void** val, int* vle
  * 范围扫描：[start, end) 字典序区间，start/end 可为 NULL 表示无界；limit<=0 表示不限。
  * 结果打包为单个 malloc 缓冲区：连续 [uint32 klen][key][uint32 vlen][val]（小端）。
  * *out 返回缓冲区（用 qzpack_free 释放），*outlen 返回字节数。
- * 成功返回命中条数，失败 -1。
+ * 成功返回命中条数，失败 -1；失败路径同样把 *out 与 *outlen 清零。
  */
 int qzpack_scan(qzpack_reader* r, const void* start, int startlen, const void* end, int endlen,
                 int limit, void** out, int* outlen);

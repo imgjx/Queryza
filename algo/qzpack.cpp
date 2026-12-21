@@ -16,6 +16,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__)
+#include <nmmintrin.h>
+#endif
+
 namespace {
 
 const char kMagic[8] = {'Q', 'Z', 'P', 'A', 'C', 'K', '1', '\0'};
@@ -42,12 +46,41 @@ struct Crc32cTable {
   }
 };
 
-uint32_t crc32c(const void* data, size_t n) {
+uint32_t crc32c_sw(const void* data, size_t n) {
   static const Crc32cTable tab;
   const uint8_t* p = (const uint8_t*)data;
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) c = tab.t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
   return c ^ 0xFFFFFFFFu;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// 硬件 SSE4.2 CRC32C（Castagnoli）指令，结果与软件表完全一致；
+// 运行期探测，以便在无该指令的 CPU / 其他架构上回退到软件实现。
+__attribute__((target("sse4.2")))
+uint32_t crc32c_hw(const uint8_t* p, size_t n) {
+  uint64_t crc = 0xFFFFFFFFu;
+  while (n >= 8) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    crc = _mm_crc32_u64(crc, v);
+    p += 8;
+    n -= 8;
+  }
+  while (n > 0) {
+    crc = _mm_crc32_u8((uint32_t)crc, *p++);
+    n--;
+  }
+  return (uint32_t)crc ^ 0xFFFFFFFFu;
+}
+#endif
+
+uint32_t crc32c(const void* data, size_t n) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool hw = __builtin_cpu_supports("sse4.2");
+  if (hw) return crc32c_hw((const uint8_t*)data, n);
+#endif
+  return crc32c_sw(data, n);
 }
 
 void putU32(std::string& out, uint32_t v) {
@@ -536,6 +569,9 @@ qzpack_reader* qzpack_open(const char* path, char* errbuf, int errlen) {
 
     // 计数与写端上限、块数关系一致性（防伪造 footer 统计）
     if (r->keyCount > (1ULL << 30)) return bad("bad key count"); // 写端上限 2^30 keys
+    // 每个数据块帧至少 13 字节（8 字节帧头 + count 1 + 空前缀/1 字节 key/空值 3 个 varint + 1 字节 key），
+    // 先按数据区大小限制块数，避免伪造巨量 blockCount 驱动索引解析与内存分配。
+    if (blockCount > limit / 13 + 1) return bad("bad block count");
     if (blockCount == 0) {
       if (r->keyCount != 0) return bad("bad key count");
     } else if (r->keyCount < blockCount) {
@@ -736,11 +772,11 @@ int qzpack_scan(qzpack_reader* r, const void* start, int startlen, const void* e
       }
     }
     if (n == 0) return 0; // 无命中：不分配缓冲区
-    *outlen = (int)buf.size();
     void* mem = malloc(buf.size());
-    if (!mem) return -1;
+    if (!mem) return -1; // 失败路径保持 *out/*outlen 为清零状态
     memcpy(mem, buf.data(), buf.size());
     *out = mem;
+    *outlen = (int)buf.size();
     return n;
   } catch (...) {
     return -1;

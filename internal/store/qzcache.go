@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"queryza/internal/qzcache"
@@ -15,6 +17,12 @@ import (
 // 并发读写频繁的节点；不持久化，重启即清空。
 type QZCache struct {
 	c *qzcache.Cache
+
+	// 热词按天分桶的 zset 没有条目级 TTL；记录已写入的日期，跨天时清掉前天及更早的桶，
+	// 与 MemCache 的 janitor 语义一致，避免进程长期运行时按天累积。
+	hotMu   sync.Mutex
+	hotDays map[string]struct{}
+	hotDay  atomic.Pointer[string] // 快速路径：当前日期，跨天才加锁清理
 }
 
 // NewQZCache 创建自研缓存后端（64 分片，分片容量交由业务 max 控制）。
@@ -54,8 +62,28 @@ func (q *QZCache) IncrHot(ctx context.Context, query string) int64 {
 	if q.c == nil {
 		return 0
 	}
-	key := "qz:hot:" + time.Now().Format("2006-01-02")
-	return int64(q.c.ZIncr([]byte(key), []byte(query), 1))
+	now := time.Now()
+	day := now.Format("2006-01-02")
+	if p := q.hotDay.Load(); p == nil || *p != day {
+		q.hotMu.Lock()
+		if p = q.hotDay.Load(); p == nil || *p != day {
+			if q.hotDays == nil {
+				q.hotDays = make(map[string]struct{})
+			}
+			q.hotDays[day] = struct{}{}
+			prev := now.AddDate(0, 0, -1).Format("2006-01-02")
+			for d := range q.hotDays {
+				if d != day && d != prev {
+					_ = q.c.DelZSet([]byte("qz:hot:" + d))
+					delete(q.hotDays, d)
+				}
+			}
+			d := day
+			q.hotDay.Store(&d)
+		}
+		q.hotMu.Unlock()
+	}
+	return int64(q.c.ZIncr([]byte("qz:hot:"+day), []byte(query), 1))
 }
 
 func (q *QZCache) HotQueryGet(ctx context.Context, node, key string) ([]byte, bool) {

@@ -11,6 +11,9 @@ extern "C" {
  * QZCACHE：Queryza 自研进程内缓存（cgo）。
  * 分片哈希表 + 每分片 LRU + 每键 TTL，另带整数计数器与 zset（热词榜）。
  * 不持久化：缓存数据都能从存储层重算，语义与 memory / redis 后端一致。
+ *
+ * 线程安全：new 之后除 free 外所有函数均可多线程并发调用（分片锁 + 原子统计）。
+ * qzcache_free 前调用方必须保证没有并发在途调用。
  */
 
 typedef struct qzcache qzcache;
@@ -35,7 +38,9 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms);
 /* zset：zadd 设置成员分数（覆盖），zincr 原子 +1 并返回新分数。 */
 int qzcache_zadd(qzcache* c, const void* zkey, int zklen, const void* member, int mlen, double score);
 double qzcache_zincr(qzcache* c, const void* zkey, int zklen, const void* member, int mlen, double delta);
-/* 只保留分数最高的 max 个成员。 */
+/* 删除整个 zset（按天热词桶过期清理）；不存在也返回 0，参数非法 -1。 */
+int qzcache_del_zset(qzcache* c, const void* zkey, int zklen);
+/* 只保留分数最高的 max 个成员；max<=0 不裁剪（与 MemCache / Redis 后端一致）。 */
 int qzcache_ztrim(qzcache* c, const void* zkey, int zklen, long long max);
 /*
  * 按分数降序返回前 n 个成员（n<=0 全部）。打包格式：
@@ -48,7 +53,7 @@ int qzcache_zrevall(qzcache* c, const void* zkey, int zklen, int n, void** out, 
 /* 清空所有数据。 */
 void qzcache_clear(qzcache* c);
 
-/* 统计与容量：当前有效条目数（含计数与 zset 条目，各按 1 计）。 */
+/* 统计与容量：当前有效条目数（已过期但未惰性清理的 kv 不计入；zset 成员各按 1 计）。 */
 long long qzcache_entries(qzcache* c);
 
 /*

@@ -2,6 +2,7 @@
 #include "qzcache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -41,13 +42,23 @@ struct Shard {
   std::unordered_map<std::string, std::unordered_map<std::string, double>> zsets;
 };
 
+inline uint64_t mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+// FNV-1a 的低位混合偏弱，分片取模前再做一次 splitmix 终结，改善连续/相似键的分片分布。
 inline uint64_t hashKey(const char* p, size_t n) {
   uint64_t h = 1469598103934665603ULL;
   for (size_t i = 0; i < n; i++) {
     h ^= (uint8_t)p[i];
     h *= 1099511628211ULL;
   }
-  return h;
+  return mix64(h);
 }
 
 bool expired(const Entry& e, long long now) { return e.expireAt > 0 && now >= e.expireAt; }
@@ -59,12 +70,35 @@ long long clampTTL(long long ttl_ms) {
 }
 
 // 单集合容量上限：超过 10 万成员时只留分数最高的 5 万。
-void pruneZSet(std::unordered_map<std::string, double>& z) {
+// 先构造新表再 swap，分配失败时保留原集合，避免中途 clear 造成数据丢失。
+using ZMap = std::unordered_map<std::string, double>;
+
+void pruneZSet(ZMap& z) {
   if (z.size() <= 100000) return;
   std::vector<std::pair<std::string, double>> items(z.begin(), z.end());
   std::sort(items.begin(), items.end(), [](const auto& a, const auto& b2) { return a.second > b2.second; });
-  z.clear();
-  for (size_t i = 0; i < 50000 && i < items.size(); i++) z[items[i].first] = items[i].second;
+  ZMap keep;
+  keep.reserve(50000);
+  for (size_t i = 0; i < 50000 && i < items.size(); i++) keep.emplace(items[i].first, items[i].second);
+  z.swap(keep);
+}
+
+// 写入 zset 成员并裁剪；新建的空 zset 在成员写入失败时回滚，避免残留空集合。
+void zsetPut(Shard& s, const std::string& zk, const std::string& m, double v) {
+  auto it = s.zsets.find(zk);
+  bool created = false;
+  if (it == s.zsets.end()) {
+    auto res = s.zsets.emplace(zk, ZMap());
+    it = res.first;
+    created = true;
+  }
+  try {
+    it->second[m] = v;
+    pruneZSet(it->second);
+  } catch (...) {
+    if (created && it->second.empty()) s.zsets.erase(it);
+    throw;
+  }
 }
 
 void touch(Shard& s, const std::string& k, Entry& e) {
@@ -76,7 +110,36 @@ void touch(Shard& s, const std::string& k, Entry& e) {
     it->second = s.lru.begin();
   } else {
     s.lru.push_front(k);
-    s.pos[k] = s.lru.begin();
+    try {
+      s.pos.emplace(k, s.lru.begin());
+    } catch (...) {
+      // pos 插入失败时回滚 lru，避免留下无主节点（后续淘汰会误删同名新键）
+      s.lru.pop_front();
+      throw;
+    }
+  }
+}
+
+// 写入 kv 并同步 LRU；新键在 touch 失败时回滚 kv，避免条目脱离 LRU 管理。
+void storeEntry(Shard& s, const std::string& k, Entry&& e) {
+  auto it = s.kv.find(k);
+  if (it == s.kv.end()) {
+    auto res = s.kv.emplace(k, std::move(e));
+    try {
+      touch(s, k, res.first->second);
+    } catch (...) {
+      s.kv.erase(res.first);
+      throw;
+    }
+    return;
+  }
+  Entry old = std::move(it->second);
+  it->second = std::move(e);
+  try {
+    touch(s, k, it->second);
+  } catch (...) {
+    it->second = std::move(old);
+    throw;
   }
 }
 
@@ -92,7 +155,7 @@ void removeKey(Shard& s, const std::string& k) {
 void evictOverflow(Shard& s, int cap) {
   // 按 LRU 从尾部淘汰直到不超过分片容量
   while (!s.lru.empty()) {
-    bool over = cap > 0 && (int)s.kv.size() > cap;
+    bool over = cap > 0 && s.kv.size() > (size_t)cap;
     if (!over) break;
     const std::string k = s.lru.back(); // 拷贝：erase 后原引用失效
     removeKey(s, k);
@@ -118,9 +181,9 @@ struct qzcache {
   int shards = 64;
   int capPerShard = 0;
   Shard* sh = nullptr; // new Shard[shards]：Shard 含 mutex 不可移动，不能用 vector
-  long long hits = 0;
-  long long misses = 0;
-  std::mutex statMu;
+  // 统计用原子计数，避免每次 Get 都抢全局互斥锁（分片缓存的主要热点）
+  std::atomic<long long> hits{0};
+  std::atomic<long long> misses{0};
 
   Shard& shardFor(const void* key, int klen) {
     uint64_t h = hashKey((const char*)key, (size_t)klen);
@@ -163,8 +226,7 @@ int qzcache_set(qzcache* c, const void* key, int klen, const void* val, int vlen
     long long ttl = clampTTL(ttl_ms);
     e.expireAt = ttl > 0 ? now + ttl : 0;
     e.lastUse = now;
-    s.kv[k] = std::move(e);
-    touch(s, k, s.kv[k]);
+    storeEntry(s, k, std::move(e));
     evictOverflow(s, c->capPerShard);
     return 0;
   } catch (...) {
@@ -185,9 +247,7 @@ int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen) 
     auto it = s.kv.find(k);
     if (it == s.kv.end() || expired(it->second, now)) {
       if (it != s.kv.end()) removeKey(s, k);
-      c->statMu.lock();
-      c->misses++;
-      c->statMu.unlock();
+      c->misses.fetch_add(1, std::memory_order_relaxed);
       return 0;
     }
     touch(s, k, it->second);
@@ -198,9 +258,7 @@ int qzcache_get(qzcache* c, const void* key, int klen, void** out, int* outlen) 
     if (!v.empty()) memcpy(mem, v.data(), v.size());
     *out = mem;
     *outlen = (int)v.size();
-    c->statMu.lock();
-    c->hits++;
-    c->statMu.unlock();
+    c->hits.fetch_add(1, std::memory_order_relaxed);
     return 1;
   } catch (...) {
     return -1;
@@ -249,8 +307,7 @@ long long qzcache_incr(qzcache* c, const void* key, int klen, long long ttl_ms) 
     long long ttl = clampTTL(ttl_ms);
     e.expireAt = fresh ? (ttl > 0 ? now + ttl : 0) : keepExp;
     e.lastUse = now;
-    s.kv[k] = std::move(e);
-    touch(s, k, s.kv[k]);
+    storeEntry(s, k, std::move(e));
     evictOverflow(s, c->capPerShard);
     return n;
   } catch (...) {
@@ -267,9 +324,7 @@ int qzcache_zadd(qzcache* c, const void* zkey, int zklen, const void* member, in
     std::string zk((const char*)zkey, (size_t)zklen);
     std::string m((const char*)member, (size_t)mlen);
     std::lock_guard<std::mutex> lk(s.mu);
-    auto& z = s.zsets[zk];
-    z[m] = score;
-    pruneZSet(z);
+    zsetPut(s, zk, m, score);
     return 0;
   } catch (...) {
     return -1;
@@ -292,18 +347,29 @@ double qzcache_zincr(qzcache* c, const void* zkey, int zklen, const void* member
     }
     double v = cur + delta;
     if (!std::isfinite(v)) return 0;
-    auto& z = s.zsets[zk];
-    z[m] = v;
-    pruneZSet(z);
+    zsetPut(s, zk, m, v);
     return v;
   } catch (...) {
     return 0;
   }
 }
 
+int qzcache_del_zset(qzcache* c, const void* zkey, int zklen) {
+  if (!c || !zkey || zklen <= 0) return -1;
+  try {
+    Shard& s = c->shardFor(zkey, zklen);
+    std::string zk((const char*)zkey, (size_t)zklen);
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.zsets.erase(zk);
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int qzcache_ztrim(qzcache* c, const void* zkey, int zklen, long long max) {
   if (!c || !zkey || zklen <= 0) return -1;
-  if (max <= 0) return 0;
+  if (max <= 0) return 0; // 与 MemCache / Redis 后端一致：max<=0 不裁剪
   try {
     Shard& s = c->shardFor(zkey, zklen);
     std::string zk((const char*)zkey, (size_t)zklen);
@@ -312,8 +378,10 @@ int qzcache_ztrim(qzcache* c, const void* zkey, int zklen, long long max) {
     if (it == s.zsets.end() || (long long)it->second.size() <= max) return 0;
     std::vector<std::pair<std::string, double>> items(it->second.begin(), it->second.end());
     std::sort(items.begin(), items.end(), [](const auto& a, const auto& b2) { return a.second > b2.second; });
-    it->second.clear();
-    for (size_t i = 0; i < (size_t)max && i < items.size(); i++) it->second[items[i].first] = items[i].second;
+    std::unordered_map<std::string, double> keep;
+    keep.reserve((size_t)max);
+    for (size_t i = 0; i < (size_t)max && i < items.size(); i++) keep.emplace(items[i].first, items[i].second);
+    it->second.swap(keep);
     return 0;
   } catch (...) {
     return -1;
@@ -379,10 +447,13 @@ void qzcache_clear(qzcache* c) {
 long long qzcache_entries(qzcache* c) {
   if (!c) return 0;
   long long n = 0;
+  long long now = nowMs();
   for (int i = 0; i < c->shards; i++) {
     Shard& s = c->sh[i];
     std::lock_guard<std::mutex> lk(s.mu);
-    n += (long long)s.kv.size();
+    for (const auto& kv : s.kv) {
+      if (!expired(kv.second, now)) n++;
+    }
     for (auto& z : s.zsets) n += (long long)z.second.size();
   }
   return n;
@@ -454,10 +525,8 @@ void qzcache_stats(qzcache* c, long long* hits, long long* misses) {
   if (hits) *hits = 0;
   if (misses) *misses = 0;
   if (!c) return;
-  c->statMu.lock();
-  if (hits) *hits = c->hits;
-  if (misses) *misses = c->misses;
-  c->statMu.unlock();
+  if (hits) *hits = c->hits.load(std::memory_order_relaxed);
+  if (misses) *misses = c->misses.load(std::memory_order_relaxed);
 }
 
 void qzcache_freebuf(void* p) { free(p); }

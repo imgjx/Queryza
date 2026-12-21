@@ -135,8 +135,49 @@ func TestZSet(t *testing.T) {
 	if len(items) != 2 || items[0].Member != "b" || items[1].Member != "a" {
 		t.Fatalf("after trim=%+v", items)
 	}
+	// max<=0 不裁剪（与 MemCache / Redis 后端一致）
+	if err := c.ZTrim([]byte("z"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ = c.ZRevAll([]byte("z"), 0); len(items) != 2 {
+		t.Fatalf("trim(0) 应不裁剪: %+v", items)
+	}
 	if items, err := c.ZRevAll([]byte("nope"), 0); err != nil || len(items) != 0 {
 		t.Fatalf("missing zset=%+v %v", items, err)
+	}
+}
+
+func TestEntriesExcludesExpiredAndDelZSet(t *testing.T) {
+	c := New(4, 0)
+	defer c.Close()
+	if err := c.Set([]byte("keep"), []byte("v"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set([]byte("gone"), []byte("v"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ZAdd([]byte("z"), []byte("m"), 1); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(8 * time.Millisecond)
+	// keep + zset 成员；已过期但尚未惰性清理的 gone 不计入
+	if e := c.Entries(); e != 2 {
+		t.Fatalf("entries 应排除过期条目: %d", e)
+	}
+	if err := c.DelZSet([]byte("z")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DelZSet([]byte("nosuch")); err != nil {
+		t.Fatalf("删除不存在的 zset 应成功: %v", err)
+	}
+	if err := c.DelZSet(nil); err != nil {
+		t.Fatalf("空 zset key 应无操作: %v", err)
+	}
+	if items, err := c.ZRevAll([]byte("z"), 0); err != nil || len(items) != 0 {
+		t.Fatalf("DelZSet 后仍读到成员: %+v %v", items, err)
+	}
+	if e := c.Entries(); e != 1 {
+		t.Fatalf("DelZSet 后 entries=%d", e)
 	}
 }
 
